@@ -10,7 +10,8 @@ This pipeline eliminates the manual bottleneck of searching through hours of mat
 1. **Phase 1 (Clip Tagger):** Extracts keyframes with `ffmpeg` and uses AI Vision (Gemini / Claude) to catalog shot type, players, camera angles, and emotions into `clip_library.json`.
 2. **Phase 1b (Clip Search):** Natural language & player search over your local clip library.
 3. **Phase 2 (Voiceover Matcher):** Pulls the written script from Google Docs and matches sentences to optimal clips using Gemini, generating `edit_plan.json`.
-4. **Phase 3 (Resolve Timeline Populator):** Connects to DaVinci Resolve via its Python API, aligns clips to voiceover audio using word-level OpenAI Whisper timestamps, and places clips with confidence markers on the timeline.
+4. **Phase 2b (Voiceover Generator):** Converts written script to individual audio clips using Gemini's native TTS API with segment caching (`generate_voiceover.py`).
+5. **Phase 3 (Resolve Timeline Populator):** Connects to DaVinci Resolve via its Python API, aligns clips to voiceover audio using word-level OpenAI Whisper timestamps, and places clips with confidence markers on the timeline.
 
 ---
 
@@ -80,13 +81,29 @@ python voiceover_matcher.py \
     --library /path/to/clips/RolandGarros2024/clip_library.json
 ```
 
-### 4. Populate DaVinci Resolve Timeline
+### 4. Generate Voiceover Audio (Gemini TTS)
+```bash
+# Generate individual segment WAV files (defaults to Algenib voice + conversational style):
+python generate_voiceover.py --script /path/to/script.txt
+
+# Customize voice or tone:
+python generate_voiceover.py --script /path/to/script.txt --voice Puck
+python generate_voiceover.py --script /path/to/script.txt --style "High-energy match commentator"
+
+# Regenerate specific paragraphs only (e.g. segments 2 and 4):
+python generate_voiceover.py --script /path/to/script.txt --segments 2,4
+
+# Preview available voices:
+python generate_voiceover.py --list-voices
+```
+
+### 5. Populate DaVinci Resolve Timeline
 ```bash
 # Timestamp-accurate placement with Whisper:
 python resolve_populator_v2.py \
     --plan /path/to/clips/RolandGarros2024/edit_plan.json \
     --clips /path/to/clips/RolandGarros2024 \
-    --voiceover /path/to/recordings/voiceover.wav
+    --voiceover voiceovers/script/voiceover.wav
 ```
 
 ---
@@ -97,3 +114,4 @@ python resolve_populator_v2.py \
 - 🟡 **Yellow**: Medium confidence (quick review recommended)
 - 🔴 **Red**: Low confidence / placeholder (replace manually)
 - 🔵 **Blue**: Whisper alignment fallback (check timeline position)
+

@@ -53,6 +53,7 @@ token.json
 /clips/
 /recordings/
 /media/
+/voiceovers/
 
 # AI Model Caches
 .cache/
@@ -71,3 +72,4 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
