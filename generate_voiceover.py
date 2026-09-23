@@ -16,17 +16,14 @@ Features:
 - Caches individual segment WAV files with SHA-256 hashes so you can edit
   or regenerate specific paragraphs without re-generating the whole script.
 - Injects customizable silence (default 0.6s) between paragraphs.
-- Stitches segments into a master voiceover.wav ready for DaVinci Resolve & Whisper.
 - Handles rate limits (RESOURCE_EXHAUSTED / 429) with automatic backoff and retry.
 - Saves progress incrementally after each segment to preserve work on interruption.
 - Outputs individual segment WAV files ready to import directly into DaVinci Resolve.
 
 Usage:
     python generate_voiceover.py --script script.txt
-    python generate_voiceover.py --script script.txt --voice Algenib --pause 0.6
     python generate_voiceover.py --script script.txt --voice Algenib
     python generate_voiceover.py --script script.txt --segments 2,4   # Regenerate only segments 2 & 4
-    python generate_voiceover.py --script script.txt --stitch-only   # Recombine without calling API
     python generate_voiceover.py --script script.txt --style "High energy sports commentator"
     python generate_voiceover.py --list-voices
 """
@@ -84,7 +81,6 @@ PREBUILT_VOICES = [
 
 DEFAULT_VOICE = "Algenib"
 DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
-DEFAULT_PAUSE_SECONDS = 0.6
 DEFAULT_SAMPLE_RATE = 24000
 MANIFEST_FILENAME = "manifest.json"
 
@@ -106,10 +102,13 @@ def get_client(api_key: Optional[str] = None):
     global _CLIENT
     if _CLIENT is None:
         try:
+            import truststore
+            # Use the macOS Keychain trust store, including enterprise root CAs.
+            truststore.inject_into_ssl()
             from google import genai
         except ImportError:
-            print("❌ google-genai is not installed.")
-            print("   Please run: pip install google-genai")
+            print("❌ Required packages are not installed.")
+            print("   Please run: python3 -m pip install -r requirements.txt")
             sys.exit(1)
 
         key = api_key or os.getenv("GEMINI_API_KEY")
@@ -149,9 +148,6 @@ def parse_script(content: str) -> List[str]:
     return paragraphs
 
 
-def compute_hash(text: str) -> str:
-    """Returns SHA-256 hash of text for caching."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 def compute_hash(text: str, voice: str, style_prompt: Optional[str]) -> str:
     """Returns SHA-256 hash of text, voice, and style prompt for caching."""
     payload = f"{voice}::{style_prompt or ''}::{text}"
@@ -221,7 +217,6 @@ def generate_segment_audio(
     output_path: Path,
     voice: str = DEFAULT_VOICE,
     model: str = DEFAULT_MODEL,
-    style_prompt: Optional[str] = None
     style_prompt: Optional[str] = DEFAULT_STYLE_PROMPT,
     max_retries: int = 5
 ) -> float:
@@ -245,17 +240,11 @@ def generate_segment_audio(
         speech_config=speech_config,
     )
 
-    if style_prompt:
     if style_prompt and style_prompt.strip().lower() != "none":
         prompt = f"{style_prompt}\n\n{text}"
     else:
         prompt = text
 
-    response = client.models.generate_content(
-        model=resolved_model,
-        contents=prompt,
-        config=config,
-    )
     last_error = None
     for attempt in range(1, max_retries + 1):
         try:
@@ -265,17 +254,8 @@ def generate_segment_audio(
                 config=config,
             )
 
-    audio_bytes = None
-    mime_type = None
             audio_bytes = None
             mime_type = None
-
-    if response.candidates and response.candidates[0].content:
-        for part in response.candidates[0].content.parts:
-            if getattr(part, "inline_data", None) and part.inline_data.data:
-                audio_bytes = part.inline_data.data
-                mime_type = part.inline_data.mime_type
-                break
             if response.candidates and response.candidates[0].content:
                 for part in response.candidates[0].content.parts:
                     if getattr(part, "inline_data", None) and part.inline_data.data:
@@ -283,18 +263,13 @@ def generate_segment_audio(
                         mime_type = part.inline_data.mime_type
                         break
 
-    if not audio_bytes:
-        raise RuntimeError(f"Gemini API did not return audio data. Response candidates: {response.candidates}")
             if not audio_bytes:
-                raise RuntimeError(f"Gemini API did not return audio data. Response candidates: {response.candidates}")
+                raise RuntimeError(
+                    f"Gemini API did not return audio data. Response candidates: {response.candidates}"
+                )
 
-    sample_rate = parse_sample_rate(mime_type, default_rate=DEFAULT_SAMPLE_RATE)
-    save_audio_bytes_to_wav(audio_bytes, output_path, sample_rate=sample_rate)
             sample_rate = parse_sample_rate(mime_type, default_rate=DEFAULT_SAMPLE_RATE)
             save_audio_bytes_to_wav(audio_bytes, output_path, sample_rate=sample_rate)
-
-    _, _, _, duration = get_wav_info(output_path)
-    return duration
             _, _, _, duration = get_wav_info(output_path)
             return duration
 
@@ -307,68 +282,15 @@ def generate_segment_audio(
                 or "quota" in err_str.lower()
                 or "rate limit" in err_str.lower()
             )
-
-def stitch_wav_files(
-    segment_paths: List[Path],
-    output_path: Path,
-    pause_seconds: float = DEFAULT_PAUSE_SECONDS
-) -> float:
-    """
-    Stitches multiple WAV files together with silence frames between them.
-    Returns total duration in seconds.
-    """
-    if not segment_paths:
-        raise ValueError("No segment files to stitch.")
             if is_rate_limit and attempt < max_retries:
                 wait_sec = extract_retry_delay(e, fallback_delay=30.0 * attempt)
-                print(f"\n   ⏳ Rate limit reached (RESOURCE_EXHAUSTED). Waiting {wait_sec:.0f}s before retrying (attempt {attempt + 1}/{max_retries})...")
+                print(
+                    f"\n   Rate limit reached (RESOURCE_EXHAUSTED). Waiting "
+                    f"{wait_sec:.0f}s before retrying (attempt {attempt + 1}/{max_retries})..."
+                )
                 time.sleep(wait_sec)
                 continue
-            else:
-                raise last_error
-
-    # Read audio format from the first segment
-    first_path = segment_paths[0]
-    with wave.open(str(first_path), "rb") as wf:
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-    raise last_error
-
-    silence_frames = int(framerate * pause_seconds)
-    silence_bytes = b"\x00" * (channels * sampwidth * silence_frames)
-
-    total_frames = 0
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with wave.open(str(output_path), "wb") as out_wf:
-        out_wf.setnchannels(channels)
-        out_wf.setsampwidth(sampwidth)
-        out_wf.setframerate(framerate)
-
-        for i, path in enumerate(segment_paths):
-            with wave.open(str(path), "rb") as in_wf:
-                in_channels = in_wf.getnchannels()
-                in_sampwidth = in_wf.getsampwidth()
-                in_framerate = in_wf.getframerate()
-
-                if (in_channels, in_sampwidth, in_framerate) != (channels, sampwidth, framerate):
-                    print(f"⚠️ Warning: Segment {path.name} format mismatch: "
-                          f"({in_channels}ch, {in_sampwidth}B, {in_framerate}Hz) vs "
-                          f"({channels}ch, {sampwidth}B, {framerate}Hz). Stitching directly.")
-
-                frames = in_wf.readframes(in_wf.getnframes())
-                out_wf.writeframes(frames)
-                total_frames += in_wf.getnframes()
-
-            # Insert pause between segments (except after the final segment)
-            if i < len(segment_paths) - 1 and silence_frames > 0:
-                out_wf.writeframes(silence_bytes)
-                total_frames += silence_frames
-
-    total_duration = total_frames / float(framerate)
-    return total_duration
-
+            raise
 
 def load_manifest(manifest_path: Path) -> Dict:
     """Loads manifest.json if exists, else empty dict."""
@@ -400,7 +322,6 @@ def print_voices():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Automate voiceover generation using Gemini Text-to-Speech API."
         description="Automate voiceover segment generation using Gemini Text-to-Speech API."
     )
     parser.add_argument(
@@ -412,7 +333,6 @@ def main():
         "--output-dir", "-o",
         type=str,
         default=None,
-        help="Directory to save audio files (default: voiceovers/<script_stem>)."
         help="Directory to save segment WAV files (default: voiceovers/<script_stem>)."
     )
     parser.add_argument(
@@ -428,19 +348,14 @@ def main():
         help=f"Gemini model name (default: {DEFAULT_MODEL})."
     )
     parser.add_argument(
-        "--pause", "-p",
         "--request-delay", "-d",
         type=float,
-        default=DEFAULT_PAUSE_SECONDS,
-        help=f"Pause duration (seconds) of silence between paragraphs (default: {DEFAULT_PAUSE_SECONDS})."
         default=1.5,
         help="Delay in seconds between consecutive API requests to prevent bursting rate limits (default: 1.5)."
     )
     parser.add_argument(
         "--style",
         type=str,
-        default=None,
-        help="Optional prompt style instruction (e.g. 'Energetic tennis match commentator')."
         default=DEFAULT_STYLE_PROMPT,
         help="Director's style instruction prompt. Defaults to a friendly, conversational tone (pass 'none' to disable)."
     )
@@ -454,11 +369,6 @@ def main():
         "--force", "-f",
         action="store_true",
         help="Force regeneration of all segments, ignoring cache."
-    )
-    parser.add_argument(
-        "--stitch-only",
-        action="store_true",
-        help="Only stitch existing segment WAVs without calling the Gemini API."
     )
     parser.add_argument(
         "--api-key",
@@ -497,7 +407,6 @@ def main():
     segments_dir = output_dir / "segments"
     segments_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = segments_dir / MANIFEST_FILENAME
-    master_wav_path = output_dir / "voiceover.wav"
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / MANIFEST_FILENAME
 
@@ -519,7 +428,6 @@ def main():
     print(f"📄 Script:       {script_path} ({len(paragraphs)} paragraphs, ~{total_words} words)")
     print(f"🗣️  Voice:        {args.voice}")
     print(f"🤖 Model:        {resolve_model_name(args.model)}")
-    print(f"⏸️  Pause:        {args.pause}s between paragraphs")
     print(f"🎭 Style:        {style_label}")
     print(f"📁 Output Dir:   {output_dir}")
     print("=" * 60)
@@ -550,20 +458,13 @@ def main():
         for s in cached_manifest["segments"]:
             cached_segments_map[s["index"]] = s
 
-    # Initialize GenAI client if API calls needed
-    client = None
-    if not args.stitch_only:
-        client = get_client(args.api_key)
-    # Initialize GenAI client
     client = get_client(args.api_key)
 
     segment_records = []
-    segment_wav_paths = []
 
     for idx, text in enumerate(paragraphs, start=1):
         seg_filename = f"segment_{idx:03d}.wav"
         seg_path = segments_dir / seg_filename
-        text_hash = compute_hash(text)
         seg_path = output_dir / seg_filename
         legacy_seg_path = output_dir / "segments" / seg_filename
 
@@ -595,7 +496,6 @@ def main():
                     "duration_seconds": round(duration, 2),
                     "text": old_record.get("text", text)
                 })
-                segment_wav_paths.append(seg_path)
             else:
                 print(f"[{idx}/{len(paragraphs)}] Segment {idx:03d}: [SKIPPED - NOT TARGETED]")
             continue
@@ -622,14 +522,6 @@ def main():
 
         preview_text = (text[:60] + "...") if len(text) > 60 else text
 
-        if args.stitch_only:
-            if not seg_path.exists():
-                print(f"❌ Error: Cannot --stitch-only because {seg_path} is missing.")
-                sys.exit(1)
-            _, _, _, duration = get_wav_info(seg_path)
-            print(f"[{idx}/{len(paragraphs)}] Segment {idx:03d}: reusing existing ({duration:.1f}s)")
-        elif is_cached:
-            duration = cached_segments_map[idx].get("duration_seconds")
         if is_cached:
             duration = None
             if has_matching_manifest:
@@ -671,40 +563,18 @@ def main():
             "duration_seconds": round(duration, 2),
             "text": text
         })
-        segment_wav_paths.append(seg_path)
 
     # Update manifest
     updated_manifest = {
         "script_file": str(script_path.resolve()),
         "voice": args.voice,
         "model": resolve_model_name(args.model),
-        "pause_seconds": args.pause,
+        "style_prompt": args.style,
         "total_segments": len(segment_records),
         "total_words": total_words,
         "segments": segment_records
     }
     save_manifest(manifest_path, updated_manifest)
-        # Save progress incrementally to manifest after each segment
-        incremental_manifest = {
-            "script_file": str(script_path.resolve()),
-            "voice": args.voice,
-            "model": resolve_model_name(args.model),
-            "style_prompt": args.style,
-            "total_segments": len(paragraphs),
-            "completed_segments": len(segment_records),
-            "total_words": total_words,
-            "segments": segment_records
-        }
-        save_manifest(manifest_path, incremental_manifest)
-
-    # Stitch segments into master file
-    print("-" * 60)
-    print("🔄 Stitching segments into master voiceover.wav...")
-    total_duration = stitch_wav_files(
-        segment_paths=segment_wav_paths,
-        output_path=master_wav_path,
-        pause_seconds=args.pause
-    )
 
     total_duration = sum(s["duration_seconds"] for s in segment_records)
     minutes = int(total_duration // 60)
@@ -714,9 +584,7 @@ def main():
     print("✅ Voiceover Generation Complete!")
     print(f"📦 Total Segments: {len(segment_records)} WAV files")
     print(f"⏱️  Total Duration: {minutes}m {seconds:02d}s ({total_duration:.1f}s)")
-    print(f"📁 Master File:    {master_wav_path}")
-    print(f"📦 Segments Dir:   {segments_dir}")
-    print(f"📁 Output Dir:     {output_dir}")
+    print(f"📦 Segment Files:  {output_dir}")
     print(f"📋 Manifest:       {manifest_path}")
     print("=" * 60)
 

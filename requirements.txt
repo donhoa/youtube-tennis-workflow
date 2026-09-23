@@ -1,5 +1,6 @@
 # AI & LLM SDKs
 google-genai>=0.1.0
+truststore>=0.10.0
 anthropic>=0.20.0
 
 # Google Docs & OAuth

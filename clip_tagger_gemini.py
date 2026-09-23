@@ -2,8 +2,8 @@
 """
 Tennis Clip Tagger — Gemini Edition
 -------------------------------------
-Processes video clips in a folder, extracts frames, sends them to Google Gemini
-for AI-powered metadata tagging, and saves results to a JSON library.
+Processes video clips in a folder, sends them to Google Gemini (gemini-3.8-flash)
+for AI-powered native video recognition and metadata tagging, and saves results to a JSON library.
 
 Uses the current Google Gen AI SDK (google-genai), NOT the deprecated google-generativeai.
 
@@ -12,7 +12,8 @@ Usage:
     python clip_tagger_gemini.py --folder /path/to/clips --tournament "Roland Garros 2024"
     python clip_tagger_gemini.py --folder /path/to/clips --player "Carlos Alcaraz"
     python clip_tagger_gemini.py --folder /path/to/clips --surface "Clay"
-    python clip_tagger_gemini.py --folder /path/to/clips --retag   # re-tag already tagged clips
+    python clip_tagger_gemini.py --folder /path/to/clips --retag         # re-tag already tagged clips
+    python clip_tagger_gemini.py --folder /path/to/clips --use-frames   # fallback to ffmpeg frame extraction
 
 Requires:
     pip install google-genai python-dotenv
@@ -22,6 +23,8 @@ Requires:
 import os
 import sys
 import json
+import time
+import re
 import argparse
 import subprocess
 import tempfile
@@ -36,10 +39,11 @@ except ImportError:
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-SUPPORTED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".m4v"}
+SUPPORTED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
 LIBRARY_FILENAME = "clip_library.json"
-MODEL = "gemini-2.5-flash"   # best balance of speed, cost, and vision quality
+MODEL = "gemini-3.8-flash"   # high-speed native video & vision understanding
 FRAMES_TO_EXTRACT = 4
+DEFAULT_MAX_RETRIES = 5
 
 _CLIENT = None
 
@@ -116,7 +120,7 @@ def extract_frames(video_path: Path, num_frames: int = FRAMES_TO_EXTRACT) -> lis
 
 # ── Gemini vision tagging ──────────────────────────────────────────────────────
 
-TAGGING_PROMPT = """You are an expert tennis analyst. Analyze these frames from a tennis video clip and return a JSON metadata object.
+TAGGING_PROMPT = """You are an expert tennis analyst. Analyze this tennis video clip and return a JSON metadata object.
 
 Hints provided by the user (trust these if given, use them to fill fields you're less certain about):
 {hints}
@@ -141,9 +145,174 @@ Required JSON structure:
 Be specific and accurate. For shot_type, describe the shot as a tennis analyst would.
 """
 
-def tag_clip(video_path: Path, hints: dict, model_name: str = MODEL) -> dict:
+def parse_metadata_response(raw: str) -> dict:
+    if not raw or not raw.strip():
+        return {"error": "Empty response from Gemini"}
+
+    clean = raw.strip()
+
+    # 1. Strip markdown code fences if present
+    match = re.search(r"```(?:json)?\s*(.*?)\s*```", clean, re.DOTALL)
+    if match:
+        clean = match.group(1).strip()
+    elif clean.startswith("```"):
+        clean = clean.split("```")[1]
+        if clean.startswith("json"):
+            clean = clean[4:]
+        clean = clean.strip()
+
+    # 2. Try direct json parsing
+    try:
+        return json.loads(clean)
+    except json.JSONDecodeError:
+        pass
+
+    # 3. Find outermost { and } in case model prepended/appended text
+    start_idx = clean.find("{")
+    end_idx = clean.rfind("}")
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        candidate = clean[start_idx:end_idx + 1]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            # 4. Remove trailing commas before } or ]
+            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
+            try:
+                return json.loads(fixed)
+            except json.JSONDecodeError:
+                pass
+
+    return {"error": "Could not parse Gemini response", "raw": raw}
+
+
+def extract_retry_delay(error: Exception, default_delay: float) -> float:
+    """Attempts to extract retry delay from Gemini rate limit / 503 error details."""
+    err_str = str(error)
+    match = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+(?:\.\d+)?)s?", err_str, re.IGNORECASE)
+    if match:
+        return max(5.0, float(match.group(1)) + 2.0)
+    match2 = re.search(r"retry after (\d+(?:\.\d+)?)", err_str, re.IGNORECASE)
+    if match2:
+        return max(5.0, float(match2.group(1)) + 2.0)
+    return default_delay
+
+
+def is_transient_error(e: Exception) -> bool:
+    """Check if an error is temporary and safe to retry (503 spikes, rate limits, network drops)."""
+    err_str = str(e).lower()
+    return any(indicator in err_str for indicator in [
+        "503",
+        "unavailable",
+        "high demand",
+        "spikes in demand",
+        "overloaded",
+        "429",
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "500",
+        "internal error",
+        "connection reset",
+        "remotedisconnected",
+        "timed out",
+        "timeout",
+    ])
+
+
+def call_gemini_with_retry(client, model_name: str, contents: list, config, max_retries: int = DEFAULT_MAX_RETRIES):
     """
-    Send extracted frames to Gemini vision and return structured metadata.
+    Call Gemini generate_content with exponential backoff for transient spikes (503/429/timeout).
+    Retries up to max_retries times with backoff: 5s, 10s, 20s, 40s, 60s.
+    """
+    for attempt in range(1, max_retries + 1):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            if is_transient_error(e) and attempt < max_retries:
+                default_delay = min(5 * (2 ** (attempt - 1)), 60)
+                wait_sec = extract_retry_delay(e, default_delay)
+                err_str = str(e)
+                reason = "Demand spike (503)" if ("503" in err_str or "demand" in err_str.lower()) else "Rate limit / capacity"
+                print(f"\n     ⏳ [{reason}] Waiting {wait_sec:.0f}s before retry ({attempt}/{max_retries})...", end="", flush=True)
+                time.sleep(wait_sec)
+                print(" Retrying...", end="", flush=True)
+            else:
+                raise
+
+
+def upload_file_with_retry(client, file_path: str, max_retries: int = DEFAULT_MAX_RETRIES):
+    """Upload a file with retry for transient network / capacity errors."""
+    for attempt in range(1, max_retries + 1):
+        try:
+            return client.files.upload(file=file_path)
+        except Exception as e:
+            if is_transient_error(e) and attempt < max_retries:
+                wait_sec = min(5 * (2 ** (attempt - 1)), 30)
+                print(f"\n     ⏳ [Upload hiccup] Waiting {wait_sec:.0f}s before retry ({attempt}/{max_retries})...", end="", flush=True)
+                time.sleep(wait_sec)
+                print(" Retrying upload...", end="", flush=True)
+            else:
+                raise
+
+
+def tag_clip_video(video_path: Path, hints: dict, model_name: str = MODEL, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
+    """
+    Upload full video clip to Gemini Files API and return structured metadata.
+    Automatically deletes the uploaded file after inference.
+    """
+    client = get_client()
+    from google.genai import types
+
+    hints_str = "\n".join(
+        f"- {k}: {v}" for k, v in hints.items() if v
+    ) or "None provided."
+    prompt = TAGGING_PROMPT.format(hints=hints_str)
+
+    video_file = None
+    try:
+        video_file = upload_file_with_retry(client, str(video_path), max_retries=max_retries)
+        while video_file.state.name == "PROCESSING":
+            time.sleep(1)
+            try:
+                video_file = client.files.get(name=video_file.name)
+            except Exception as e:
+                if is_transient_error(e):
+                    time.sleep(2)
+                    continue
+                raise
+
+        if video_file.state.name == "FAILED":
+            return {"error": f"Gemini video processing failed: {getattr(video_file, 'error', 'Unknown error')}"}
+
+        response = call_gemini_with_retry(
+            client=client,
+            model_name=model_name,
+            contents=[video_file, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                max_output_tokens=2048,
+                temperature=0.1,
+            ),
+            max_retries=max_retries,
+        )
+        return parse_metadata_response(response.text)
+    finally:
+        if video_file is not None:
+            try:
+                client.files.delete(name=video_file.name)
+            except Exception:
+                pass
+
+
+def tag_clip_frames(video_path: Path, hints: dict, model_name: str = MODEL, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
+    """
+    Fallback method: Extract evenly spaced frames from video using ffmpeg
+    and send JPEG frames to Gemini vision.
     """
     frame_bytes_list = extract_frames(video_path)
 
@@ -156,7 +325,6 @@ def tag_clip(video_path: Path, hints: dict, model_name: str = MODEL) -> dict:
 
     from google.genai import types
 
-    # Build contents list: image parts first, then the text prompt
     contents = []
     for frame_bytes in frame_bytes_list:
         contents.append(
@@ -165,30 +333,36 @@ def tag_clip(video_path: Path, hints: dict, model_name: str = MODEL) -> dict:
     contents.append(TAGGING_PROMPT.format(hints=hints_str))
 
     client = get_client()
-    response = client.models.generate_content(
-        model=model_name,
+    response = call_gemini_with_retry(
+        client=client,
+        model_name=model_name,
         contents=contents,
         config=types.GenerateContentConfig(
-            max_output_tokens=800,
-            temperature=0.1,   # low temperature for more consistent structured output
-        )
+            response_mime_type="application/json",
+            max_output_tokens=2048,
+            temperature=0.1,
+        ),
+        max_retries=max_retries,
     )
+    return parse_metadata_response(response.text)
 
-    raw = response.text.strip()
 
-    # Strip markdown fences if model adds them despite instructions
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    raw = raw.strip()
-
+def tag_clip(video_path: Path, hints: dict, model_name: str = MODEL, use_frames: bool = False, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
+    """
+    Tag clip using Gemini. Defaults to native video processing (Gemini 3.8 Flash).
+    Falls back to frame extraction if requested via --use-frames or if video upload fails.
+    """
+    if use_frames:
+        return tag_clip_frames(video_path, hints, model_name=model_name, max_retries=max_retries)
     try:
-        metadata = json.loads(raw)
-    except json.JSONDecodeError:
-        metadata = {"error": "Could not parse Gemini response", "raw": raw}
-
-    return metadata
+        res = tag_clip_video(video_path, hints, model_name=model_name, max_retries=max_retries)
+        if "error" not in res:
+            return res
+        print(f"\n     ⚠️  Native video failed ({res['error']}). Falling back to ffmpeg frame extraction...", flush=True)
+        return tag_clip_frames(video_path, hints, model_name=model_name, max_retries=max_retries)
+    except Exception as e:
+        print(f"\n     ⚠️  Native video error ({e}). Falling back to ffmpeg frame extraction...", flush=True)
+        return tag_clip_frames(video_path, hints, model_name=model_name, max_retries=max_retries)
 
 
 # ── Library management ─────────────────────────────────────────────────────────
@@ -224,7 +398,9 @@ def main():
     parser.add_argument("--player", default="", help="Hint: primary player in the clips")
     parser.add_argument("--surface", default="", help="Hint: surface (Clay / Grass / Hard)")
     parser.add_argument("--retag", action="store_true", help="Re-tag clips that are already in the library")
+    parser.add_argument("--use-frames", action="store_true", help="Fallback to ffmpeg frame extraction instead of native video recognition")
     parser.add_argument("--model", default=MODEL, help=f"Gemini model to use (default: {MODEL})")
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES, help=f"Max retry attempts on API rate limits or 503 demand spikes (default: {DEFAULT_MAX_RETRIES})")
     args = parser.parse_args()
 
     folder = Path(args.folder)
@@ -247,6 +423,8 @@ def main():
 
     print(f"\n🎾 Tennis Clip Tagger — Gemini Edition")
     print(f"   Model     : {args.model}")
+    print(f"   Mode      : {'Frames (ffmpeg)' if args.use_frames else 'Native Video'}")
+    print(f"   Retries   : {args.max_retries} max attempts (exponential backoff)")
     print(f"   Folder    : {folder}")
     print(f"   Clips found: {len(video_files)}")
     if any(hints.values()):
@@ -269,10 +447,16 @@ def main():
         print(f"  [{i}/{len(video_files)}] 🔍 Tagging: {clip_key} ...", end=" ", flush=True)
 
         try:
-            metadata = tag_clip(clip_path, hints, model_name=args.model)
+            metadata = tag_clip(
+                clip_path,
+                hints,
+                model_name=args.model,
+                use_frames=args.use_frames,
+                max_retries=args.max_retries
+            )
             metadata["filename"] = clip_key
             metadata["tagged_at"] = datetime.now().isoformat()
-            metadata["tagged_by"] = f"gemini/{args.model}"
+            metadata["tagged_by"] = f"gemini/{args.model}" + (" (frames)" if args.use_frames else " (native video)")
             library[clip_key] = metadata
 
             if "error" in metadata:

@@ -7,7 +7,7 @@ An automated clip-finding and DaVinci Resolve timeline-population pipeline desig
 ## Overview
 
 This pipeline eliminates the manual bottleneck of searching through hours of match footage to find clips that match voiceover scripts:
-1. **Phase 1 (Clip Tagger):** Extracts keyframes with `ffmpeg` and uses AI Vision (Gemini / Claude) to catalog shot type, players, camera angles, and emotions into `clip_library.json`.
+1. **Phase 1 (Clip Tagger):** Uses **Gemini 3.8 Flash** with native video recognition (or optional `ffmpeg` frame extraction) to catalog shot type, players, camera angles, and emotions into `clip_library.json`.
 2. **Phase 1b (Clip Search):** Natural language & player search over your local clip library.
 3. **Phase 2 (Voiceover Matcher):** Pulls the written script from Google Docs and matches sentences to optimal clips using Gemini, generating `edit_plan.json`.
 4. **Phase 2b (Voiceover Generator):** Converts written script to individual audio clips using Gemini's native TTS API with segment caching (`generate_voiceover.py`).
@@ -64,8 +64,21 @@ This pipeline eliminates the manual bottleneck of searching through hours of mat
 
 ### 1. Tag Clips
 ```bash
+# Default: High-speed native video recognition using Gemini 3.8 Flash
 python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
     --tournament "Roland Garros 2024" --surface "Clay"
+
+# Optional: Fall back to ffmpeg frame extraction
+python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
+    --use-frames
+
+# Optional: Adjust retry attempts (default is 5 with exponential backoff for 503 spikes):
+python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
+    --max-retries 7
+
+# Optional: Switch model if 3.8 is under sustained regional high demand:
+python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
+    --model gemini-2.5-flash
 ```
 
 ### 2. Search Clips
