@@ -1,7 +1,7 @@
+import base64
 import os
 from pathlib import Path
 from google import genai
-from google.genai import types
 
 DEFAULT_STYLE = os.environ.get(
     "TTS_STYLE",
@@ -10,37 +10,31 @@ DEFAULT_STYLE = os.environ.get(
 
 
 def generate_voiceover(script_text: str, out_wav: Path, voice: str = "Algenib") -> Path:
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-
-    response = client.models.generate_content(
-        model="gemini-3.8-flash-tts",
-        contents=[
-            types.Content(
-                role="user",
-                parts=[
-                    types.Part(
-                        text=script_text,
-                        speech_metadata=types.SpeechMetadata(style=DEFAULT_STYLE),
-                    )
-                ],
-            )
-        ],
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(voice=voice)
-            ),
-        ),
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"],
+        http_options={"api_version": "v1beta"},
     )
 
-    audio_bytes = None
-    for part in response.candidates[0].content.parts:
-        if part.inline_data and part.inline_data.data:
-            audio_bytes = part.inline_data.data
-            break
+    interaction = client.interactions.create(
+        model="gemini-3.8-flash-tts",
+        input=[{
+            "type": "user_input",
+            "content": [{
+                "type": "text",
+                "text": script_text,
+                "annotations": [{
+                    "type": "speech_metadata",
+                    "style": DEFAULT_STYLE,
+                }],
+            }],
+        }],
+        response_format={"type": "audio"},
+        generation_config={"speech_config": [{"voice": voice}]},
+    )
 
-    if not audio_bytes:
+    output_audio = interaction.output_audio
+    if not output_audio or not output_audio.data:
         raise RuntimeError("Gemini TTS returned no audio bytes.")
 
-    out_wav.write_bytes(audio_bytes)
+    out_wav.write_bytes(base64.b64decode(output_audio.data))
     return out_wav
