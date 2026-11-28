@@ -1,0 +1,7 @@
+*.json
+!sample_manifest.json
+local_output/
+__pycache__/
+*.pyc
+.venv/
+.env
