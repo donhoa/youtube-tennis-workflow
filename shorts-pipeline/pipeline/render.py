@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
 
+TRANSITIONS = ["smoothleft", "smoothright", "smoothup", "slideleft", "slideright"]
+
 
 def render_short(
     image_paths: list[Path],
@@ -42,19 +44,25 @@ def render_short(
         last_label = "v0"
     else:
         offset = durations[0]
-        filters.append(
-            f"[v0][v1]xfade=transition=fade:duration={fade_sec}:offset={offset:.3f}[x1]"
-        )
-        for idx in range(2, len(image_paths)):
-            offset += durations[idx - 1]
+        for idx in range(1, len(image_paths)):
+            previous_label = "v0" if idx == 1 else f"x{idx - 1}"
+            transition = TRANSITIONS[(idx - 1) % len(TRANSITIONS)]
             filters.append(
-                f"[x{idx - 1}][v{idx}]xfade=transition=fade:duration={fade_sec}:offset={offset:.3f}[x{idx}]"
+                f"[{previous_label}][v{idx}]xfade=transition={transition}:"
+                f"duration={fade_sec}:offset={offset:.3f}[x{idx}]"
             )
+            if idx < len(image_paths) - 1:
+                offset += durations[idx]
         last_label = f"x{len(image_paths) - 1}"
 
     # Burn in ASS captions
     escaped_ass = str(ass_path).replace("\\", "/").replace(":", "\\:")
-    filters.append(f"[{last_label}]ass='{escaped_ass}'[vout]")
+    fonts_dir = Path(__file__).resolve().parent.parent / "fonts"
+    fonts_option = ""
+    if fonts_dir.is_dir():
+        escaped_fonts = str(fonts_dir).replace("\\", "/").replace(":", "\\:")
+        fonts_option = f":fontsdir='{escaped_fonts}'"
+    filters.append(f"[{last_label}]ass='{escaped_ass}'{fonts_option}[vout]")
 
     cmd.extend(
         [

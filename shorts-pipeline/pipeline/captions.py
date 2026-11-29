@@ -7,11 +7,11 @@ ASS_HEADER = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
-WrapStyle: 2
+WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,80,80,380,1
+Style: Default,Oswald,84,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,95,95,380,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -127,6 +127,33 @@ def _clean_display_word(word: str) -> str:
     return word.replace("{", "").replace("}", "").upper()
 
 
+def _group_words_into_chunks(
+    words: list[dict], max_words: int = 3, max_chars: int = 18
+) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    chunk: list[dict] = []
+    char_count = 0
+
+    for word in words:
+        text = word["text"]
+        next_char_count = char_count + (1 if chunk else 0) + len(text)
+        if chunk and (len(chunk) >= max_words or next_char_count > max_chars):
+            chunks.append(chunk)
+            chunk = []
+            char_count = 0
+
+        chunk.append(word)
+        char_count += (1 if len(chunk) > 1 else 0) + len(text)
+        if re.search(r"""[.!?]["'”’)\]}]*$""", text):
+            chunks.append(chunk)
+            chunk = []
+            char_count = 0
+
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
 def transcribe_and_align(
     wav_path: Path,
     script_text: str,
@@ -157,9 +184,7 @@ def transcribe_and_align(
 
     # Build 3-word caption chunks with yellow active-word highlighting
     lines = [ASS_HEADER]
-    chunk_size = 3
-    for i in range(0, len(aligned_words), chunk_size):
-        chunk = aligned_words[i : i + chunk_size]
+    for chunk in _group_words_into_chunks(aligned_words):
         for active_idx, active_word in enumerate(chunk):
             ev_start = active_word["start"]
             if active_idx < len(chunk) - 1:
