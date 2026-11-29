@@ -19,8 +19,8 @@ Break the following tennis YouTube Short script into fast-paced sequential visua
 Rules:
 - Every word of the original script must appear verbatim across the scenes in order (do not rewrite or drop words).
 - Keep each scene punchy: aim for 8 to 12 words per scene (roughly 2.5 to 3.5 seconds of speech each) so visuals change frequently.
-- For each scene, write a crisp, specific Google Image search query depicting the exact tennis player, tournament, shot, or moment mentioned (e.g., "Alexander Zverev Roland Garros 2026 forehand close up portrait").
-- Vary the visual angle across consecutive scenes (e.g., close-up portrait, match action shot, trophy celebration, crowd/stadium shot) so consecutive scenes never look identical.
+- For each scene, write a short, clean 4 to 6 word editorial image search query naming the exact player and tournament or year when available (e.g., "Alexander Zverev US Open 2026", "Rafael Nadal US Open 2019").
+- Avoid pose, bench, camera-angle, and long descriptive phrases that could return unrelated players.
 - Prefer editorial sports photography; avoid words like "wallpaper", "meme", or "vector".
 
 SCRIPT:

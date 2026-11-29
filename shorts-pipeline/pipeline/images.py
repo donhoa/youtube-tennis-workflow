@@ -8,8 +8,9 @@ import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 TARGET_SIZE = (1080, 1920)
-BLOCKED_DOMAINS = (
-    "gettyimages.",
+BLOCKED_URL_SUBSTRINGS = (
+    "gettyimages",
+    "getty",
     "alamy.",
     "shutterstock.",
     "istockphoto.",
@@ -17,7 +18,24 @@ BLOCKED_DOMAINS = (
     "123rf.",
     "depositphotos.",
     "vecteezy.",
+    "reutersconnect.com",
+    "watermark",
+    "ytimg.com",
+    "pinimg.com",
+    "s.yimg.com",
+    "encrypted-tbn0.gstatic.com",
+    "sportsorca.com",
 )
+_GENERIC_QUERY_WORDS = {
+    "atp", "wta", "us", "open", "french", "australian", "wimbledon",
+    "roland", "garros", "grand", "slam", "stadium", "court", "arthur",
+    "ashe", "trophy", "tennis", "match", "action", "portrait", "photo",
+    "editorial", "sports", "madrid", "rome", "paris", "cincinnati",
+    "indian", "wells", "miami", "canada", "toronto", "montreal",
+    "shanghai", "beijing", "tokyo", "doha", "dubai", "monte", "carlo",
+    "queens", "halle",
+}
+_CAPITALIZED_WORD = re.compile(r"\b[A-Z][A-Za-z'-]*\b")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; TennisShortsBot/1.0)"}
 
 _FRONTAL_CASCADE = cv2.CascadeClassifier(
@@ -123,6 +141,78 @@ def _image_search_queries(query: str) -> list[str]:
     return queries
 
 
+def _player_surnames(query: str) -> list[str]:
+    name_tokens = [
+        token
+        for token in _CAPITALIZED_WORD.findall(query)
+        if token.casefold() not in _GENERIC_QUERY_WORDS
+    ]
+    surnames = [
+        name_tokens[index + 1] if index + 1 < len(name_tokens) else name_tokens[index]
+        for index in range(0, len(name_tokens), 2)
+    ]
+    return list(dict.fromkeys(surnames))
+
+
+def _candidate_matches_player(candidate: dict, surnames: list[str]) -> bool:
+    if not surnames:
+        return True
+    searchable_text = (
+        f"{candidate.get('title', '')} {candidate.get('imageUrl', '')}"
+    ).casefold()
+    return any(
+        re.search(rf"(?<!\w){re.escape(surname.casefold())}(?!\w)", searchable_text)
+        for surname in surnames
+    )
+
+
+def _is_blocked_image_url(url: str) -> bool:
+    lowered_url = url.casefold()
+    return any(blocked in lowered_url for blocked in BLOCKED_URL_SUBSTRINGS)
+
+
+def _resolve_candidates(
+    candidates: list[dict],
+    out_path: Path,
+    used_urls: set[str],
+    failures: list[str],
+) -> tuple[str, tuple[float, float], list[int]] | None:
+    downloaded: dict[str, tuple[bytes, int, int] | None] = {}
+
+    for minimum_height in (900, 720):
+        for candidate in candidates:
+            url = candidate.get("imageUrl", "")
+            if not url or url in used_urls or _is_blocked_image_url(url):
+                continue
+            if url not in downloaded:
+                try:
+                    response = requests.get(url, headers=HEADERS, timeout=10)
+                    response.raise_for_status()
+                    with Image.open(io.BytesIO(response.content)) as img:
+                        downloaded[url] = (response.content, img.width, img.height)
+                except (
+                    requests.RequestException,
+                    UnidentifiedImageError,
+                    OSError,
+                    cv2.error,
+                ) as error:
+                    failures.append(f"{type(error).__name__}: {error}")
+                    downloaded[url] = None
+
+            image_data = downloaded[url]
+            if image_data is None:
+                continue
+            content, width, height = image_data
+            if width < 600 or height < minimum_height:
+                continue
+
+            with Image.open(io.BytesIO(content)) as img:
+                _, focus = smart_crop_vertical(img, out_path)
+            return url, focus, [width, height]
+
+    return None
+
+
 def fetch_scene_images(
     scenes: list,
     out_dir: Path,
@@ -140,54 +230,55 @@ def fetch_scene_images(
         if custom_queue:
             src = custom_queue.pop(0)
             with Image.open(src) as img:
+                dimensions = [img.width, img.height]
                 _, focus = smart_crop_vertical(img, out_path)
             image_paths.append(out_path)
             manifest.append(
-                {"scene": idx, "source": f"custom:{src.name}", "query": scene.image_query, "focus": focus}
+                {
+                    "scene": idx,
+                    "source": f"custom:{src.name}",
+                    "query": scene.image_query,
+                    "focus": focus,
+                    "dimensions": dimensions,
+                }
             )
             continue
 
-        saved_url = None
-        saved_focus = (0.5, 0.35)
         candidate_count = 0
         failures: list[str] = []
+        candidates: list[dict] = []
+        seen_candidate_urls: set[str] = set()
 
         for search_query in _image_search_queries(scene.image_query):
-            candidates = _serper_image_search(search_query)
-            candidate_count += len(candidates)
+            search_results = _serper_image_search(search_query)
+            candidate_count += len(search_results)
+            for candidate in search_results:
+                url = candidate.get("imageUrl", "")
+                if url and url not in seen_candidate_urls:
+                    candidates.append(candidate)
+                    seen_candidate_urls.add(url)
 
-            for cand in candidates:
-                url = cand.get("imageUrl", "")
-                if not url or url in used_urls:
-                    continue
-                if any(bad in url.lower() for bad in BLOCKED_DOMAINS):
-                    continue
-                image_width = cand.get("imageWidth")
-                if image_width is not None and image_width < 600:
-                    continue
+        surnames = _player_surnames(scene.image_query)
+        verified_candidates = [
+            candidate
+            for candidate in candidates
+            if _candidate_matches_player(candidate, surnames)
+        ]
+        unverified_candidates = [
+            candidate
+            for candidate in candidates
+            if surnames and not _candidate_matches_player(candidate, surnames)
+        ]
 
-                try:
-                    r = requests.get(url, headers=HEADERS, timeout=10)
-                    r.raise_for_status()
-                    with Image.open(io.BytesIO(r.content)) as img:
-                        if img.width < 600 or img.height < 400:
-                            continue
-                        _, saved_focus = smart_crop_vertical(img, out_path)
-                    used_urls.add(url)
-                    saved_url = url
-                    break
-                except (
-                    requests.RequestException,
-                    UnidentifiedImageError,
-                    OSError,
-                    cv2.error,
-                ) as error:
-                    failures.append(f"{type(error).__name__}: {error}")
+        resolved = _resolve_candidates(
+            verified_candidates, out_path, used_urls, failures
+        )
+        if resolved is None and unverified_candidates:
+            resolved = _resolve_candidates(
+                unverified_candidates, out_path, used_urls, failures
+            )
 
-            if saved_url:
-                break
-
-        if not saved_url:
+        if resolved is None:
             failure_details = "; ".join(failures[-3:]) or "no eligible image results"
             raise RuntimeError(
                 f"Could not download a clean image for scene {idx} after "
@@ -195,9 +286,17 @@ def fetch_scene_images(
                 f"Last errors: {failure_details}"
             )
 
+        saved_url, saved_focus, dimensions = resolved
+        used_urls.add(saved_url)
         image_paths.append(out_path)
         manifest.append(
-            {"scene": idx, "source": saved_url, "query": scene.image_query, "focus": saved_focus}
+            {
+                "scene": idx,
+                "source": saved_url,
+                "query": scene.image_query,
+                "focus": saved_focus,
+                "dimensions": dimensions,
+            }
         )
 
     return image_paths, manifest
