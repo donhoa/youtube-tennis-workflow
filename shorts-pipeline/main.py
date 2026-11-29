@@ -21,20 +21,20 @@ def slugify(name: str) -> str:
 
 
 def run_pipeline(script_text: str, slug: str, work_dir: Path, custom_images: list[Path] | None = None):
-    print(f"[1/5] Storyboarding '{slug}'...")
+    print(f"[1/5] Storyboarding '{slug}' (targeting ~3s cuts)...")
     scenes = build_storyboard(script_text)
 
     print(f"[2/5] Generating Algenib voiceover ({len(scenes)} scenes)...")
     wav_path = generate_voiceover(script_text, work_dir / "voiceover.wav", voice="Algenib")
 
-    print("[3/5] Transcribing audio and aligning scene cuts...")
+    print("[3/5] Transcribing audio, aligning ground-truth script captions & scene cuts...")
     ass_path = work_dir / "captions.ass"
-    durations, _ = transcribe_and_align(wav_path, scenes, ass_path)
+    durations, _ = transcribe_and_align(wav_path, script_text, scenes, ass_path)
 
-    print("[4/5] Fetching and center-cropping images to 1080x1920...")
+    print("[4/5] Fetching and subject-aware cropping images to 1080x1920...")
     image_paths, manifest = fetch_scene_images(scenes, work_dir / "images", custom_images)
 
-    print("[5/5] Rendering final MP4 with FFmpeg...")
+    print("[5/5] Rendering final MP4 with Ken Burns zoom, crossfades & captions...")
     out_mp4 = work_dir / f"{slug}.mp4"
     render_short(image_paths, durations, wav_path, ass_path, out_mp4)
 

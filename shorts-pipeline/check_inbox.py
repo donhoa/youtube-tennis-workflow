@@ -11,7 +11,6 @@ def main():
     service = build("drive", "v3", credentials=creds, cache_discovery=False)
     root_id = os.environ["DRIVE_ROOT_FOLDER_ID"]
 
-    # Find 01_Inbox inside Shorts Pipeline
     q_folder = (
         f"name='01_Inbox' and '{root_id}' in parents "
         f"and mimeType='{FOLDER_MIME}' and trashed=false"

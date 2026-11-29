@@ -8,23 +8,35 @@ def render_short(
     audio_path: Path,
     ass_path: Path,
     out_mp4: Path,
-    fade_sec: float = 0.35,
+    fade_sec: float = 0.30,
+    fps: int = 30,
 ) -> Path:
     if len(image_paths) != len(durations):
         raise ValueError("image_paths and durations must have the same length.")
 
     cmd = ["ffmpeg", "-y"]
-    for idx, (img, dur) in enumerate(zip(image_paths, durations)):
-        # Extend each clip slightly except the last so xfade overlaps cleanly
-        clip_dur = dur + fade_sec if idx < len(image_paths) - 1 else dur + 0.25
-        cmd.extend(["-loop", "1", "-t", f"{clip_dur:.3f}", "-i", str(img)])
+    for img in image_paths:
+        cmd.extend(["-i", str(img)])
 
     audio_idx = len(image_paths)
     cmd.extend(["-i", str(audio_path)])
 
     filters = []
-    for idx in range(len(image_paths)):
-        filters.append(f"[{idx}:v]fps=30,format=yuv420p,setsar=1[v{idx}]")
+    for idx, dur in enumerate(durations):
+        clip_dur = dur + fade_sec if idx < len(image_paths) - 1 else dur + 0.25
+        frames = max(15, int(round(clip_dur * fps)))
+        if idx % 2 == 0:
+            z_expr = f"1+0.07*(on/{frames})"
+        else:
+            z_expr = f"1.07-0.07*(on/{frames})"
+
+        filters.append(
+            f"[{idx}:v]scale=1620:2880:flags=lanczos,"
+            f"zoompan=z='{z_expr}':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=1080x1920:fps={fps},"
+            f"format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+        )
 
     if len(image_paths) == 1:
         last_label = "v0"

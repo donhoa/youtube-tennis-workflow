@@ -2,7 +2,7 @@ import io
 from pathlib import Path
 from google.auth import default
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -15,11 +15,11 @@ class DrivePipelineClient:
         self.service = build("drive", "v3", credentials=creds, cache_discovery=False)
         self.root_id = root_folder_id
         self.folders = {
-            name: self._get_or_create_folder(name, root_folder_id)
+            name: self._get_folder_id(name, root_folder_id)
             for name in ["01_Inbox", "02_Processing", "03_Output", "04_Archive", "05_Failed"]
         }
 
-    def _get_or_create_folder(self, name: str, parent_id: str) -> str:
+    def _get_folder_id(self, name: str, parent_id: str) -> str:
         q = (
             f"name='{name}' and '{parent_id}' in parents "
             f"and mimeType='{FOLDER_MIME}' and trashed=false"
@@ -27,8 +27,7 @@ class DrivePipelineClient:
         res = self.service.files().list(q=q, fields="files(id)").execute()
         if res["files"]:
             return res["files"][0]["id"]
-        meta = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
-        return self.service.files().create(body=meta, fields="id").execute()["id"]
+        raise RuntimeError(f"Expected subfolder '{name}' inside Drive root folder '{parent_id}'.")
 
     def move_item(self, file_id: str, from_folder: str, to_folder: str):
         self.service.files().update(
@@ -77,7 +76,6 @@ class DrivePipelineClient:
         if item["mimeType"] != FOLDER_MIME:
             return self._download_text(item["id"], item["mimeType"]), custom_images
 
-        # Subfolder drop: look for a script Doc/txt + any custom images
         q = f"'{item['id']}' in parents and trashed=false"
         children = (
             self.service.files()
@@ -100,9 +98,3 @@ class DrivePipelineClient:
         if not script_text:
             raise ValueError(f"No Google Doc or .txt script found inside folder '{item['name']}'")
         return script_text, custom_images
-
-    def upload_file(self, local_path: Path, target_folder: str, mime_type: str) -> str:
-        meta = {"name": local_path.name, "parents": [self.folders[target_folder]]}
-        media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
-        created = self.service.files().create(body=meta, media_body=media, fields="id").execute()
-        return created["id"]

@@ -1,3 +1,4 @@
+import difflib
 import re
 from pathlib import Path
 from faster_whisper import WhisperModel
@@ -16,41 +17,170 @@ Style: Default,DejaVu Sans,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
+WHITE_TAG = r"{\c&H00FFFFFF&}"
+YELLOW_TAG = r"{\c&H0000FFFF&}"
+
 
 def _fmt_ass_time(sec: float) -> str:
+    sec = max(0.0, sec)
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
     s = sec % 60
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def transcribe_and_align(wav_path: Path, scenes: list, out_ass: Path) -> tuple[list[float], float]:
+def _normalize(token: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", token.lower())
+
+
+def _tokenize_script(script_text: str) -> list[str]:
+    """Split script on whitespace while keeping hyphenated words and abbreviations intact."""
+    raw_tokens = script_text.split()
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        cleaned = tok.strip("“”\"'()[]—–")
+        if cleaned:
+            tokens.append(cleaned)
+    return tokens
+
+
+def _align_script_to_whisper(
+    script_tokens: list[str],
+    whisper_words: list[dict],
+    total_duration: float,
+) -> list[dict]:
+    """Map script tokens onto Whisper timestamps using SequenceMatcher."""
+    if not script_tokens:
+        return []
+    if not whisper_words:
+        step = total_duration / len(script_tokens)
+        return [
+            {"text": token, "start": index * step, "end": (index + 1) * step}
+            for index, token in enumerate(script_tokens)
+        ]
+
+    script_normalized = [_normalize(token) for token in script_tokens]
+    whisper_normalized = [_normalize(word["text"]) for word in whisper_words]
+    matcher = difflib.SequenceMatcher(
+        None, script_normalized, whisper_normalized, autojunk=False
+    )
+    aligned: list[dict | None] = [None] * len(script_tokens)
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                word = whisper_words[j1 + offset]
+                aligned[i1 + offset] = {
+                    "text": script_tokens[i1 + offset],
+                    "start": word["start"],
+                    "end": word["end"],
+                }
+        elif tag == "replace":
+            span_start = whisper_words[j1]["start"]
+            span_end = whisper_words[j2 - 1]["end"]
+            count = i2 - i1
+            step = max(0.05, (span_end - span_start) / count)
+            for offset in range(count):
+                aligned[i1 + offset] = {
+                    "text": script_tokens[i1 + offset],
+                    "start": span_start + offset * step,
+                    "end": span_start + (offset + 1) * step,
+                }
+
+    index = 0
+    while index < len(aligned):
+        if aligned[index] is not None:
+            index += 1
+            continue
+        start_index = index
+        while index < len(aligned) and aligned[index] is None:
+            index += 1
+        end_index = index
+
+        prev_end = aligned[start_index - 1]["end"] if start_index > 0 else 0.0
+        next_start = aligned[end_index]["start"] if end_index < len(aligned) else total_duration
+        span = max(0.05 * (end_index - start_index), next_start - prev_end)
+        step = span / (end_index - start_index)
+        for offset, token_index in enumerate(range(start_index, end_index)):
+            aligned[token_index] = {
+                "text": script_tokens[token_index],
+                "start": prev_end + offset * step,
+                "end": prev_end + (offset + 1) * step,
+            }
+
+    result: list[dict] = []
+    for item in aligned:
+        start = float(item["start"])
+        end = float(item["end"])
+        if result and start < result[-1]["end"]:
+            start = result[-1]["end"]
+        if end <= start + 0.04:
+            end = start + 0.04
+        result.append(
+            {"text": item["text"], "start": start, "end": min(total_duration, end)}
+        )
+
+    return result
+
+
+def _clean_display_word(word: str) -> str:
+    return word.replace("{", "").replace("}", "").upper()
+
+
+def transcribe_and_align(
+    wav_path: Path,
+    script_text: str,
+    scenes: list,
+    out_ass: Path,
+) -> tuple[list[float], float]:
     model = WhisperModel("base.en", device="cpu", compute_type="int8")
-    segments, info = model.transcribe(str(wav_path), word_timestamps=True)
+    segments, info = model.transcribe(
+        str(wav_path),
+        word_timestamps=True,
+        initial_prompt=script_text,
+    )
     total_duration = float(info.duration)
 
-    words = []
+    whisper_words = []
     for seg in segments:
         if seg.words:
             for w in seg.words:
                 txt = w.word.strip()
                 if txt:
-                    words.append({"text": txt, "start": w.start, "end": w.end})
+                    whisper_words.append(
+                        {"text": txt, "start": float(w.start), "end": float(w.end)}
+                    )
 
-    # Build 3-word caption chunks
+    aligned_words = _align_script_to_whisper(
+        _tokenize_script(script_text), whisper_words, total_duration
+    )
+
+    # Build 3-word caption chunks with yellow active-word highlighting
     lines = [ASS_HEADER]
     chunk_size = 3
-    for i in range(0, len(words), chunk_size):
-        chunk = words[i : i + chunk_size]
-        start = _fmt_ass_time(chunk[0]["start"])
-        end = _fmt_ass_time(chunk[-1]["end"])
-        text = " ".join(w["text"] for w in chunk).replace("{", "").replace("}", "")
-        lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{text.upper()}")
+    for i in range(0, len(aligned_words), chunk_size):
+        chunk = aligned_words[i : i + chunk_size]
+        for active_idx, active_word in enumerate(chunk):
+            ev_start = active_word["start"]
+            if active_idx < len(chunk) - 1:
+                ev_end = max(active_word["end"], chunk[active_idx + 1]["start"])
+            else:
+                ev_end = active_word["end"]
+
+            rendered_parts = []
+            for j, word in enumerate(chunk):
+                tag = YELLOW_TAG if j == active_idx else WHITE_TAG
+                rendered_parts.append(f"{tag}{_clean_display_word(word['text'])}")
+
+            dialogue_text = " ".join(rendered_parts)
+            lines.append(
+                f"Dialogue: 0,{_fmt_ass_time(ev_start)},{_fmt_ass_time(ev_end)},Default,,0,0,0,,{dialogue_text}"
+            )
 
     out_ass.write_text("\n".join(lines), encoding="utf-8")
 
-    # Align storyboard scenes proportionally to Whisper word timestamps
-    scene_word_counts = [max(1, len(re.findall(r"\w+", s.narration))) for s in scenes]
+    # Align storyboard scene cuts to the script word timestamps
+    scene_word_counts = [max(1, len(_tokenize_script(scene.narration))) for scene in scenes]
     total_scene_words = sum(scene_word_counts)
 
     durations: list[float] = []
@@ -61,13 +191,20 @@ def transcribe_and_align(wav_path: Path, scenes: list, out_ass: Path) -> tuple[l
         cum_words += count
         if idx == len(scene_word_counts) - 1:
             end_time = total_duration
-        elif words:
-            word_idx = min(len(words) - 1, int((cum_words / total_scene_words) * len(words)))
-            end_time = max(cursor_time + 1.5, words[word_idx]["end"])
+        elif aligned_words:
+            word_idx = min(
+                len(aligned_words) - 1,
+                max(
+                    0,
+                    int(round((cum_words / total_scene_words) * len(aligned_words))) - 1,
+                ),
+            )
+            end_time = max(cursor_time + 1.2, aligned_words[word_idx]["end"])
+            end_time = min(end_time, total_duration - 0.5)
         else:
             end_time = total_duration * (cum_words / total_scene_words)
 
-        durations.append(round(end_time - cursor_time, 3))
+        durations.append(round(max(0.8, end_time - cursor_time), 3))
         cursor_time = end_time
 
     return durations, total_duration
