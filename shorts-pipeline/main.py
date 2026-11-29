@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import tempfile
 import traceback
 from pathlib import Path
@@ -63,19 +64,21 @@ def main():
         return
 
     slug = slugify(item["name"])
+    artifacts_dir = Path("artifacts")
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory() as tmp:
         work_dir = Path(tmp)
         try:
             script_text, custom_images = drive.load_job_inputs(item, work_dir)
             out_mp4, manifest_path = run_pipeline(script_text, slug, work_dir, custom_images)
-            drive.upload_file(out_mp4, "03_Output", "video/mp4")
-            drive.upload_file(manifest_path, "03_Output", "application/json")
+            shutil.copy2(out_mp4, artifacts_dir / out_mp4.name)
+            shutil.copy2(manifest_path, artifacts_dir / manifest_path.name)
             drive.move_item(item["id"], "02_Processing", "04_Archive")
-            print(f"Success: uploaded {out_mp4.name} to 03_Output.")
+            print(f"Success: saved {out_mp4.name} to artifacts/ and archived script.")
         except Exception:
-            err_file = work_dir / f"{slug}_error.txt"
+            err_file = artifacts_dir / f"{slug}_error.txt"
             err_file.write_text(traceback.format_exc(), encoding="utf-8")
-            drive.upload_file(err_file, "05_Failed", "text/plain")
             drive.move_item(item["id"], "02_Processing", "05_Failed")
             raise
 

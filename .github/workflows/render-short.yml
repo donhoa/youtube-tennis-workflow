@@ -70,3 +70,12 @@ jobs:
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
         run: python main.py
+
+      - name: Upload Short as GitHub Artifact
+        if: always() && steps.inbox.outputs.has_items == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tennis-short-${{ github.run_number }}
+          path: shorts-pipeline/artifacts/
+          retention-days: 14
+          if-no-files-found: ignore

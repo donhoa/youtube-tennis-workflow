@@ -1,6 +1,7 @@
 *.json
 !sample_manifest.json
 local_output/
+artifacts/
 __pycache__/
 *.pyc
 .venv/
