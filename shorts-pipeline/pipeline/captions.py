@@ -11,14 +11,14 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,84,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,95,95,380,1
+Style: Default,Montserrat,72,&H00FFFFFF,&H0066D1FF,&H48100C0C,&H00000000,-1,0,0,0,100,100,0,0,3,18,0,2,95,95,380,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 WHITE_TAG = r"{\c&H00FFFFFF&}"
-YELLOW_TAG = r"{\c&H0000FFFF&}"
+GOLD_TAG = r"{\c&H0066D1FF&}"
 
 
 def _fmt_ass_time(sec: float) -> str:
@@ -124,11 +124,11 @@ def _align_script_to_whisper(
 
 
 def _clean_display_word(word: str) -> str:
-    return word.replace("{", "").replace("}", "").upper()
+    return word.replace("{", "").replace("}", "")
 
 
 def _group_words_into_chunks(
-    words: list[dict], max_words: int = 3, max_chars: int = 18
+    words: list[dict], max_words: int = 3, max_chars: int = 16
 ) -> list[list[dict]]:
     chunks: list[list[dict]] = []
     chunk: list[dict] = []
@@ -194,7 +194,7 @@ def transcribe_and_align(
 
             rendered_parts = []
             for j, word in enumerate(chunk):
-                tag = YELLOW_TAG if j == active_idx else WHITE_TAG
+                tag = GOLD_TAG if j == active_idx else WHITE_TAG
                 rendered_parts.append(f"{tag}{_clean_display_word(word['text'])}")
 
             dialogue_text = " ".join(rendered_parts)
