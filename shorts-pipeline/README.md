@@ -19,10 +19,22 @@ Add these under **Settings -> Secrets and variables -> Actions**:
 - `GOOGLE_SERVICE_ACCOUNT_JSON` — Full JSON contents of your Google Drive Service Account key
 
 ## Local Testing
+
+Use `//` in a script to define manual narration beats. For one-to-one custom photos,
+put exactly one `.txt` script and the numbered `.jpg`, `.jpeg`, `.png`, or `.webp`
+images in a folder; include one photo per non-empty `//` segment. Images are matched
+in natural numeric order (`1.jpg`, `2.jpg`, `10.jpg`). The same folder layout works
+in Google Drive.
+
+```text
+Intro. // McEnroe, // Federer, // Nadal, // Outro.
+```
+
 ```bash
 cd shorts-pipeline
 pip install -r requirements.txt
 export GEMINI_API_KEY="your-gemini-key"
 export SERPER_API_KEY="your-serper-key"
 python main.py --local sample_script.txt
+python main.py --local path/to/script-and-images/
 ```

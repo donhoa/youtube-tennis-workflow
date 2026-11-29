@@ -238,6 +238,7 @@ def fetch_scene_images(
                     "scene": idx,
                     "source": f"custom:{src.name}",
                     "query": scene.image_query,
+                    "narration": scene.narration,
                     "focus": focus,
                     "dimensions": dimensions,
                 }

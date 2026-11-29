@@ -1,4 +1,5 @@
 import io
+import re
 from pathlib import Path
 from google.auth import default
 from googleapiclient.discovery import build
@@ -7,6 +8,14 @@ from googleapiclient.http import MediaIoBaseDownload
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
 DOC_MIME = "application/vnd.google-apps.document"
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _natural_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r"(\d+)", name)
+    )
 
 
 class DrivePipelineClient:
@@ -86,14 +95,22 @@ class DrivePipelineClient:
         script_text = ""
         custom_dir = work_dir / "custom_images"
         custom_dir.mkdir(parents=True, exist_ok=True)
+        image_children = []
 
         for child in children:
-            if child["mimeType"] == DOC_MIME or child["name"].lower().endswith(".txt"):
+            name = child["name"]
+            if name.startswith("."):
+                continue
+            extension = Path(name).suffix.lower()
+            if child["mimeType"] == DOC_MIME or extension == ".txt":
                 script_text = self._download_text(child["id"], child["mimeType"])
-            elif child["mimeType"].startswith("image/"):
-                out = custom_dir / child["name"]
-                self._download_binary(child["id"], out)
-                custom_images.append(out)
+            elif child["mimeType"].startswith("image/") or extension in IMAGE_EXTENSIONS:
+                image_children.append(child)
+
+        for child in sorted(image_children, key=lambda image: _natural_sort_key(image["name"])):
+            out = custom_dir / child["name"]
+            self._download_binary(child["id"], out)
+            custom_images.append(out)
 
         if not script_text:
             raise ValueError(f"No Google Doc or .txt script found inside folder '{item['name']}'")

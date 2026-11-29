@@ -208,6 +208,16 @@ def transcribe_and_align(
     scene_word_counts = [max(1, len(_tokenize_script(scene.narration))) for scene in scenes]
     total_scene_words = sum(scene_word_counts)
 
+    if not scene_word_counts:
+        return [], total_duration
+
+    minimum_scene_duration = 0.30
+    if total_duration < len(scene_word_counts) * minimum_scene_duration:
+        raise RuntimeError(
+            f"Audio duration {total_duration:.3f}s is too short for "
+            f"{len(scene_word_counts)} scenes at the {minimum_scene_duration:.2f}s minimum."
+        )
+
     durations: list[float] = []
     cursor_time = 0.0
     cum_words = 0
@@ -217,19 +227,29 @@ def transcribe_and_align(
         if idx == len(scene_word_counts) - 1:
             end_time = total_duration
         elif aligned_words:
-            word_idx = min(
-                len(aligned_words) - 1,
-                max(
-                    0,
-                    int(round((cum_words / total_scene_words) * len(aligned_words))) - 1,
-                ),
-            )
-            end_time = max(cursor_time + 1.2, aligned_words[word_idx]["end"])
-            end_time = min(end_time, total_duration - 0.5)
+            word_idx = min(len(aligned_words) - 1, cum_words - 1)
+            end_time = aligned_words[word_idx]["end"]
         else:
             end_time = total_duration * (cum_words / total_scene_words)
 
-        durations.append(round(max(0.8, end_time - cursor_time), 3))
+        if idx < len(scene_word_counts) - 1:
+            remaining_scenes = len(scene_word_counts) - idx - 1
+            latest_end = min(
+                total_duration - 0.15,
+                total_duration - remaining_scenes * minimum_scene_duration,
+            )
+            end_time = min(
+                max(cursor_time + minimum_scene_duration, end_time),
+                latest_end,
+            )
+
+        duration = end_time - cursor_time
+        if duration < minimum_scene_duration:
+            raise RuntimeError(
+                f"Scene {idx + 1} duration {duration:.3f}s is below the "
+                f"{minimum_scene_duration:.2f}s minimum."
+            )
+        durations.append(round(duration, 3))
         cursor_time = end_time
 
     return durations, total_duration

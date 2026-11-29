@@ -12,6 +12,19 @@ class Storyboard(BaseModel):
     scenes: list[Scene]
 
 
+def parse_manual_cuts(raw_script: str) -> tuple[str, list[Scene] | None]:
+    if "//" not in raw_script:
+        return raw_script.strip(), None
+
+    segments = [segment.strip() for segment in raw_script.split("//") if segment.strip()]
+    clean_script = " ".join(" ".join(segments).split())
+    scenes = [
+        Scene(narration=segment, image_query=f"custom scene {index + 1}")
+        for index, segment in enumerate(segments)
+    ]
+    return clean_script, scenes
+
+
 def build_storyboard(script_text: str) -> list[Scene]:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     prompt = f"""

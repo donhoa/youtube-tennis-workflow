@@ -8,10 +8,10 @@ import traceback
 from pathlib import Path
 
 from pipeline.captions import transcribe_and_align
-from pipeline.drive_client import DrivePipelineClient
+from pipeline.drive_client import DrivePipelineClient, _natural_sort_key
 from pipeline.images import fetch_scene_images
 from pipeline.render import render_short
-from pipeline.storyboard import build_storyboard
+from pipeline.storyboard import build_storyboard, parse_manual_cuts
 from pipeline.tts import generate_voiceover
 
 
@@ -21,15 +21,27 @@ def slugify(name: str) -> str:
 
 
 def run_pipeline(script_text: str, slug: str, work_dir: Path, custom_images: list[Path] | None = None):
-    print(f"[1/5] Storyboarding '{slug}' (targeting ~3s cuts)...")
-    scenes = build_storyboard(script_text)
+    clean_script, manual_scenes = parse_manual_cuts(script_text)
+    if manual_scenes is not None:
+        if not manual_scenes:
+            raise ValueError("Manual cut script contains no non-empty scenes.")
+        if custom_images is not None and len(custom_images) != len(manual_scenes):
+            raise ValueError(
+                f"Cut count mismatch: script has {len(manual_scenes)} "
+                f"'//'-separated scenes, but {len(custom_images)} numbered images were provided."
+            )
+        scenes = manual_scenes
+        print(f"[1/5] Using {len(scenes)} manual scenes for '{slug}'...")
+    else:
+        print(f"[1/5] Storyboarding '{slug}' (targeting ~3s cuts)...")
+        scenes = build_storyboard(clean_script)
 
     print(f"[2/5] Generating Algenib voiceover ({len(scenes)} scenes)...")
-    wav_path = generate_voiceover(script_text, work_dir / "voiceover.wav", voice="Algenib")
+    wav_path = generate_voiceover(clean_script, work_dir / "voiceover.wav", voice="Algenib")
 
     print("[3/5] Transcribing audio, aligning ground-truth script captions & scene cuts...")
     ass_path = work_dir / "captions.ass"
-    durations, _ = transcribe_and_align(wav_path, script_text, scenes, ass_path)
+    durations, _ = transcribe_and_align(wav_path, clean_script, scenes, ass_path)
 
     print("[4/5] Fetching and subject-aware cropping images to 1080x1920...")
     image_paths, manifest = fetch_scene_images(scenes, work_dir / "images", custom_images)
@@ -49,11 +61,47 @@ def main():
     args = parser.parse_args()
 
     if args.local:
-        script_path = Path(args.local)
-        slug = slugify(script_path.name)
+        local_path = Path(args.local)
+        if local_path.is_dir():
+            scripts = sorted(
+                (
+                    path
+                    for path in local_path.iterdir()
+                    if path.is_file()
+                    and not path.name.startswith(".")
+                    and path.suffix.lower() == ".txt"
+                ),
+                key=lambda path: _natural_sort_key(path.name),
+            )
+            if len(scripts) != 1:
+                raise ValueError(
+                    f"Expected exactly one non-hidden .txt script in '{local_path}', found {len(scripts)}."
+                )
+            script_path = scripts[0]
+            custom_images = sorted(
+                (
+                    path
+                    for path in local_path.iterdir()
+                    if path.is_file()
+                    and not path.name.startswith(".")
+                    and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+                ),
+                key=lambda path: _natural_sort_key(path.name),
+            )
+        else:
+            script_path = local_path
+            custom_images = None
+            if script_path.suffix.lower() != ".txt":
+                raise ValueError("--local must point to a .txt file or a folder containing one.")
+        slug = slugify(local_path.name)
         out_dir = Path("local_output") / slug
         out_dir.mkdir(parents=True, exist_ok=True)
-        mp4, manifest = run_pipeline(script_path.read_text(encoding="utf-8"), slug, out_dir)
+        mp4, manifest = run_pipeline(
+            script_path.read_text(encoding="utf-8"),
+            slug,
+            out_dir,
+            custom_images,
+        )
         print(f"Done! Local MP4 saved to: {mp4} (manifest: {manifest})")
         return
 
