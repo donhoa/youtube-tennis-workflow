@@ -1,10 +1,11 @@
 import io
 import os
+import re
 from pathlib import Path
 import cv2
 import numpy as np
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 TARGET_SIZE = (1080, 1920)
 BLOCKED_DOMAINS = (
@@ -100,6 +101,28 @@ def _serper_image_search(query: str) -> list[dict]:
     return [cand for _, cand in sorted(enumerate(images), key=_rank)]
 
 
+def _image_search_queries(query: str) -> list[str]:
+    modifiers = {
+        "close",
+        "close-up",
+        "dust",
+        "explosion",
+        "high",
+        "macro",
+        "motion",
+        "shot",
+        "slow",
+        "speed",
+        "up",
+    }
+    terms = re.findall(r"[\w'-]+", query)
+    simplified = " ".join(term for term in terms if term.lower() not in modifiers)
+    queries = [query]
+    if simplified and simplified.casefold() != query.casefold():
+        queries.append(simplified)
+    return queries
+
+
 def fetch_scene_images(
     scenes: list,
     out_dir: Path,
@@ -124,34 +147,53 @@ def fetch_scene_images(
             )
             continue
 
-        candidates = _serper_image_search(scene.image_query)
         saved_url = None
         saved_focus = (0.5, 0.35)
+        candidate_count = 0
+        failures: list[str] = []
 
-        for cand in candidates:
-            url = cand.get("imageUrl", "")
-            if not url or url in used_urls:
-                continue
-            if any(bad in url.lower() for bad in BLOCKED_DOMAINS):
-                continue
-            if cand.get("imageWidth", 0) < 600:
-                continue
+        for search_query in _image_search_queries(scene.image_query):
+            candidates = _serper_image_search(search_query)
+            candidate_count += len(candidates)
 
-            try:
-                r = requests.get(url, headers=HEADERS, timeout=10)
-                r.raise_for_status()
-                with Image.open(io.BytesIO(r.content)) as img:
-                    if img.width < 600 or img.height < 400:
-                        continue
-                    _, saved_focus = smart_crop_vertical(img, out_path)
-                used_urls.add(url)
-                saved_url = url
+            for cand in candidates:
+                url = cand.get("imageUrl", "")
+                if not url or url in used_urls:
+                    continue
+                if any(bad in url.lower() for bad in BLOCKED_DOMAINS):
+                    continue
+                image_width = cand.get("imageWidth")
+                if image_width is not None and image_width < 600:
+                    continue
+
+                try:
+                    r = requests.get(url, headers=HEADERS, timeout=10)
+                    r.raise_for_status()
+                    with Image.open(io.BytesIO(r.content)) as img:
+                        if img.width < 600 or img.height < 400:
+                            continue
+                        _, saved_focus = smart_crop_vertical(img, out_path)
+                    used_urls.add(url)
+                    saved_url = url
+                    break
+                except (
+                    requests.RequestException,
+                    UnidentifiedImageError,
+                    OSError,
+                    cv2.error,
+                ) as error:
+                    failures.append(f"{type(error).__name__}: {error}")
+
+            if saved_url:
                 break
-            except Exception:
-                continue
 
         if not saved_url:
-            raise RuntimeError(f"Could not download a clean image for scene {idx}: {scene.image_query}")
+            failure_details = "; ".join(failures[-3:]) or "no eligible image results"
+            raise RuntimeError(
+                f"Could not download a clean image for scene {idx} after "
+                f"{candidate_count} candidates: {scene.image_query}. "
+                f"Last errors: {failure_details}"
+            )
 
         image_paths.append(out_path)
         manifest.append(
