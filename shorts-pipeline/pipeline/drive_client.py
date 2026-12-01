@@ -25,17 +25,24 @@ class DrivePipelineClient:
         self.root_id = root_folder_id
         self.folders = {
             name: self._get_folder_id(name, root_folder_id)
-            for name in ["01_Inbox", "02_Processing", "03_Output", "04_Archive", "05_Failed"]
+            for name in ["01_Inbox", "02_Done"]
         }
+        photo_bank_id = self._find_folder_id("00_Photo_Bank", root_folder_id)
+        if photo_bank_id:
+            self.folders["00_Photo_Bank"] = photo_bank_id
 
-    def _get_folder_id(self, name: str, parent_id: str) -> str:
+    def _find_folder_id(self, name: str, parent_id: str) -> str | None:
         q = (
             f"name='{name}' and '{parent_id}' in parents "
             f"and mimeType='{FOLDER_MIME}' and trashed=false"
         )
         res = self.service.files().list(q=q, fields="files(id)").execute()
-        if res["files"]:
-            return res["files"][0]["id"]
+        return res["files"][0]["id"] if res["files"] else None
+
+    def _get_folder_id(self, name: str, parent_id: str) -> str:
+        folder_id = self._find_folder_id(name, parent_id)
+        if folder_id:
+            return folder_id
         raise RuntimeError(f"Expected subfolder '{name}' inside Drive root folder '{parent_id}'.")
 
     def move_item(self, file_id: str, from_folder: str, to_folder: str):
@@ -46,7 +53,7 @@ class DrivePipelineClient:
             fields="id, parents",
         ).execute()
 
-    def claim_next_inbox_item(self) -> dict | None:
+    def get_next_inbox_item(self) -> dict | None:
         q = f"'{self.folders['01_Inbox']}' in parents and trashed=false"
         res = (
             self.service.files()
@@ -55,9 +62,7 @@ class DrivePipelineClient:
         )
         if not res["files"]:
             return None
-        item = res["files"][0]
-        self.move_item(item["id"], "01_Inbox", "02_Processing")
-        return item
+        return res["files"][0]
 
     def _download_text(self, file_id: str, mime_type: str) -> str:
         buf = io.BytesIO()

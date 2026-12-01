@@ -7,7 +7,7 @@ on:
   workflow_dispatch: # Adds a manual "Run workflow" button in GitHub
 
 concurrency:
-  group: render-tennis-short
+  group: shorts-pipeline
   cancel-in-progress: false
 
 jobs:
@@ -69,6 +69,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
+          # Optional overrides (an empty TTS_STYLE disables style metadata):
+          # TTS_STYLE: "warm and neutral delivery with micro-pauses"
+          # TTS_TEMPERATURE: "1.0"
         run: python main.py
 
       - name: Upload Short as GitHub Artifact

@@ -106,7 +106,7 @@ def main():
         return
 
     drive = DrivePipelineClient(os.environ["DRIVE_ROOT_FOLDER_ID"])
-    item = drive.claim_next_inbox_item()
+    item = drive.get_next_inbox_item()
     if not item:
         print("01_Inbox is empty. Exiting.")
         return
@@ -122,12 +122,15 @@ def main():
             out_mp4, manifest_path = run_pipeline(script_text, slug, work_dir, custom_images)
             shutil.copy2(out_mp4, artifacts_dir / out_mp4.name)
             shutil.copy2(manifest_path, artifacts_dir / manifest_path.name)
-            drive.move_item(item["id"], "02_Processing", "04_Archive")
-            print(f"Success: saved {out_mp4.name} to artifacts/ and archived script.")
+            drive.move_item(item["id"], "01_Inbox", "02_Done")
+            print(f"Success: saved {out_mp4.name} to artifacts/ and moved job to 02_Done.")
         except Exception:
             err_file = artifacts_dir / f"{slug}_error.txt"
             err_file.write_text(traceback.format_exc(), encoding="utf-8")
-            drive.move_item(item["id"], "02_Processing", "05_Failed")
+            print(
+                f"ERROR: job '{item['name']}' failed; leaving it in 01_Inbox.\n"
+                f"{traceback.format_exc()}"
+            )
             raise
 
 
