@@ -6,6 +6,10 @@ from google import genai
 from google.genai import types
 
 
+DEFAULT_TTS_STYLE = "warm and neutral delivery with micro-pauses"
+DEFAULT_TTS_TEMPERATURE = 1.0
+
+
 def _convert_to_wav(audio_data: bytes, mime_type: str) -> bytes:
     if "wav" in mime_type.lower():
         return audio_data
@@ -38,20 +42,34 @@ def _convert_to_wav(audio_data: bytes, mime_type: str) -> bytes:
     return wav_header + audio_data
 
 
+def _tts_settings() -> tuple[str, float]:
+    raw_style = os.environ.get("TTS_STYLE")
+    style = DEFAULT_TTS_STYLE if raw_style is None else raw_style.strip()
+    raw_temp = (os.environ.get("TTS_TEMPERATURE") or "").strip()
+    return style, float(raw_temp) if raw_temp else DEFAULT_TTS_TEMPERATURE
+
+
+def _build_text_part(script_text: str, style: str) -> types.Part:
+    # The script stays verbatim: the TTS model reads any prepended text aloud.
+    if style:
+        return types.Part(
+            text=script_text,
+            speech_metadata=types.SpeechMetadata(style=style),
+        )
+    return types.Part.from_text(text=script_text)
+
+
 def generate_voiceover(script_text: str, out_wav: Path, voice: str = "Algenib") -> Path:
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"],
         http_options=types.HttpOptions(api_version="v1beta"),
     )
 
-    style = os.environ.get("TTS_STYLE", "").strip()
-    if style:
-        text_part = types.Part(
-            text=script_text,
-            speech_metadata=types.SpeechMetadata(style=style),
-        )
-    else:
-        text_part = types.Part.from_text(text=script_text)
+    style, temperature = _tts_settings()
+    print(
+        f"TTS config: voice={voice}, temperature={temperature}, style={style or '<none>'}"
+    )
+    text_part = _build_text_part(script_text, style)
 
     audio_data = bytearray()
     mime_type = "audio/L16;rate=24000"
@@ -59,7 +77,7 @@ def generate_voiceover(script_text: str, out_wav: Path, voice: str = "Algenib") 
         model="gemini-3.8-flash-lite-tts",
         contents=[types.Content(role="user", parts=[text_part])],
         config=types.GenerateContentConfig(
-            temperature=1,
+            temperature=temperature,
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
