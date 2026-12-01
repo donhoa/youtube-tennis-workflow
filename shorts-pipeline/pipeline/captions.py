@@ -33,6 +33,40 @@ def _normalize(token: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", token.lower())
 
 
+_ONES = (
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+).split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _int_to_words(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + (f" {_ONES[n % 10]}" if n % 10 else "")
+    if n < 1000:
+        rest = f" {_int_to_words(n % 100)}" if n % 100 else ""
+        return f"{_ONES[n // 100]} hundred{rest}"
+    if n < 10000:
+        if 1100 <= n <= 2099 and n % 100 and n % 1000 >= 100:
+            low = n % 100
+            low_words = _int_to_words(low) if low >= 10 else f"oh {_ONES[low]}"
+            return f"{_int_to_words(n // 100)} {low_words}"
+        rest = f" {_int_to_words(n % 1000)}" if n % 1000 else ""
+        return f"{_ONES[n // 1000]} thousand{rest}"
+    return " ".join(_ONES[int(d)] for d in str(n))
+
+
+def _normalize_for_alignment(token: str) -> str:
+    """Spoken-word form of a token, used only for matching (never displayed)."""
+    text = token.lower().replace("%", " percent ")
+    text = re.sub(r"[-\u2010-\u2015\u2212/]+", " ", text)
+    text = re.sub(r"\d+", lambda m: f" {_int_to_words(int(m.group()))} ", text)
+    text = re.sub(r"[^a-z\s]+", "", text)
+    return " ".join(text.split())
+
+
 def _tokenize_script(script_text: str) -> list[str]:
     """Split script on whitespace while keeping hyphenated words and abbreviations intact."""
     raw_tokens = script_text.split()
@@ -59,8 +93,26 @@ def _align_script_to_whisper(
             for index, token in enumerate(script_tokens)
         ]
 
-    script_normalized = [_normalize(token) for token in script_tokens]
-    whisper_normalized = [_normalize(word["text"]) for word in whisper_words]
+    # Digits expand to spoken words on both sides; each script token owns a run
+    # of sub-words that is merged back into one displayed token afterwards.
+    script_normalized: list[str] = []
+    owners: list[int] = []
+    for t_idx, token in enumerate(script_tokens):
+        subs = _normalize_for_alignment(token).split() or [_normalize(token)]
+        script_normalized.extend(subs)
+        owners.extend([t_idx] * len(subs))
+    whisper_flat: list[dict] = []
+    whisper_normalized: list[str] = []
+    for word in whisper_words:
+        subs = _normalize_for_alignment(word["text"]).split() or [
+            _normalize(word["text"])
+        ]
+        for sub in subs:
+            whisper_normalized.append(sub)
+            whisper_flat.append(word)
+    whisper_words = whisper_flat
+    script_tokens_orig = script_tokens
+    script_tokens = script_normalized
     matcher = difflib.SequenceMatcher(
         None, script_normalized, whisper_normalized, autojunk=False
     )
@@ -108,10 +160,25 @@ def _align_script_to_whisper(
                 "end": prev_end + (offset + 1) * step,
             }
 
+    merged: list[dict] = []
+    last_owner = -1
+    for item, owner in zip(aligned, owners):
+        if owner == last_owner:
+            merged[-1]["end"] = max(merged[-1]["end"], float(item["end"]))
+            continue
+        last_owner = owner
+        merged.append(
+            {
+                "text": script_tokens_orig[owner],
+                "start": float(item["start"]),
+                "end": float(item["end"]),
+            }
+        )
+
     result: list[dict] = []
-    for item in aligned:
-        start = float(item["start"])
-        end = float(item["end"])
+    for item in merged:
+        start = item["start"]
+        end = item["end"]
         if result and start < result[-1]["end"]:
             start = result[-1]["end"]
         if end <= start + 0.04:

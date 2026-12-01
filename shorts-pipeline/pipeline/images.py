@@ -38,12 +38,66 @@ _GENERIC_QUERY_WORDS = {
 _CAPITALIZED_WORD = re.compile(r"\b[A-Z][A-Za-z'-]*\b")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; TennisShortsBot/1.0)"}
 
-_FRONTAL_CASCADE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-_PROFILE_CASCADE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_profileface.xml"
-)
+def _load_cascade(name: str) -> cv2.CascadeClassifier:
+    return cv2.CascadeClassifier(cv2.data.haarcascades + name)
+
+
+_FRONTAL_CASCADE = _load_cascade("haarcascade_frontalface_default.xml")
+_FRONTAL_ALT2_CASCADE = _load_cascade("haarcascade_frontalface_alt2.xml")
+_PROFILE_CASCADE = _load_cascade("haarcascade_profileface.xml")
+
+_FOCUS_HINTS = (("_left", 0.25), ("_center", 0.50), ("_right", 0.75))
+
+
+def _focus_from_filename(stem: str | None) -> tuple[float, float] | None:
+    if not stem:
+        return None
+    lowered = stem.lower()
+    for hint, fx in _FOCUS_HINTS:
+        if hint in lowered:
+            return fx, 0.30
+    return None
+
+
+def _detect_faces(gray: np.ndarray) -> list[tuple[float, float, float, float]]:
+    """Run frontal/alt2/profile cascades (profile also on a flipped copy)."""
+    h, w = gray.shape[:2]
+    min_size = (max(24, int(w * 0.04)), max(24, int(h * 0.03)))
+    flipped = cv2.flip(gray, 1)
+    boxes: list[tuple[float, float, float, float]] = []
+
+    for cascade in (_FRONTAL_CASCADE, _FRONTAL_ALT2_CASCADE):
+        for x, y, fw, fh in cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=min_size
+        ):
+            boxes.append((x, y, fw, fh))
+    for x, y, fw, fh in _PROFILE_CASCADE.detectMultiScale(
+        gray, scaleFactor=1.1, minNeighbors=4, minSize=min_size
+    ):
+        boxes.append((x, y, fw, fh))
+    for x, y, fw, fh in _PROFILE_CASCADE.detectMultiScale(
+        flipped, scaleFactor=1.1, minNeighbors=4, minSize=min_size
+    ):
+        boxes.append((w - x - fw, y, fw, fh))
+
+    return [
+        (float(x), float(y), float(fw), float(fh))
+        for x, y, fw, fh in boxes
+        if fw >= 0.06 * w and fw >= 45
+    ]
+
+
+def _best_face(
+    faces: list[tuple[float, float, float, float]], w: int
+) -> tuple[float, float, float, float]:
+    def score(box):
+        x, _, fw, fh = box
+        centrality = float(
+            np.clip(1.0 - abs((x + fw / 2.0) / w - 0.5) * 1.4, 0.2, 1.0)
+        )
+        return fw * fh * centrality
+
+    return max(faces, key=score)
 
 
 def _detect_subject_center(img: Image.Image) -> tuple[float, float]:
@@ -52,16 +106,9 @@ def _detect_subject_center(img: Image.Image) -> tuple[float, float]:
     h, w = rgb.shape[:2]
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
-    faces = _FRONTAL_CASCADE.detectMultiScale(
-        gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(w * 0.05), int(h * 0.05))
-    )
-    if len(faces) == 0:
-        faces = _PROFILE_CASCADE.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=4, minSize=(int(w * 0.05), int(h * 0.05))
-        )
-
-    if len(faces) > 0:
-        x, y, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+    faces = _detect_faces(gray)
+    if faces:
+        x, y, fw, fh = _best_face(faces, w)
         cx = (x + fw / 2.0) / w
         cy = (y + fh / 2.0) / h
         return float(np.clip(cx, 0.12, 0.88)), float(np.clip(cy, 0.15, 0.70))
@@ -73,21 +120,30 @@ def _detect_subject_center(img: Image.Image) -> tuple[float, float]:
     sh, sw = mag.shape
     mag[int(sh * 0.85) :, :] *= 0.3
 
+    xs = (np.arange(sw) + 0.5) / sw
+    ys = (np.arange(sh) + 0.5) / sh
+    prior = np.exp(
+        -((xs[None, :] - 0.5) ** 2) / (2 * 0.24**2)
+        - ((ys[:, None] - 0.38) ** 2) / (2 * 0.30**2)
+    )
+    mag = mag * prior
+
     col_weights = mag.sum(axis=0)
     row_weights = mag.sum(axis=1)
     if col_weights.sum() > 0 and row_weights.sum() > 0:
-        cx = float((np.arange(sw) * col_weights).sum() / col_weights.sum() / sw)
-        cy = float((np.arange(sh) * row_weights).sum() / row_weights.sum() / sh)
-        return float(np.clip(cx, 0.18, 0.82)), float(np.clip(cy, 0.20, 0.65))
+        cx = float((xs * col_weights).sum() / col_weights.sum())
+        cy = float((ys * row_weights).sum() / row_weights.sum())
+        return float(np.clip(cx, 0.25, 0.75)), float(np.clip(cy, 0.20, 0.65))
 
     return 0.5, 0.35
 
 
 def smart_crop_vertical(
-    img: Image.Image, out_path: Path
+    img: Image.Image, out_path: Path, hint_name: str | None = None
 ) -> tuple[Path, tuple[float, float]]:
     img = ImageOps.exif_transpose(img).convert("RGB")
-    cx, cy = _detect_subject_center(img)
+    focus = _focus_from_filename(Path(hint_name).stem if hint_name else None)
+    cx, cy = focus if focus else _detect_subject_center(img)
     cropped = ImageOps.fit(
         img,
         TARGET_SIZE,
@@ -231,7 +287,7 @@ def fetch_scene_images(
             src = custom_queue.pop(0)
             with Image.open(src) as img:
                 dimensions = [img.width, img.height]
-                _, focus = smart_crop_vertical(img, out_path)
+                _, focus = smart_crop_vertical(img, out_path, src.name)
             image_paths.append(out_path)
             manifest.append(
                 {
