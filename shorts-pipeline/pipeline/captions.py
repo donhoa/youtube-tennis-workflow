@@ -11,7 +11,8 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,72,&H00FFFFFF,&H0066D1FF,&H48100C0C,&H00000000,-1,0,0,0,100,100,0,0,3,18,0,2,95,95,380,1
+Style: BoxBg,Montserrat,72,&HFF000000,&HFF000000,&H48100C0C,&H00000000,-1,0,0,0,100,100,0,0,3,18,0,2,95,95,380,1
+Style: TextFg,Montserrat,72,&H00FFFFFF,&H0066D1FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,2,95,95,380,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -221,6 +222,34 @@ def _group_words_into_chunks(
     return chunks
 
 
+def _build_dialogue_lines(aligned_words: list[dict]) -> list[str]:
+    """One seamless tag-free box event per chunk, plus per-word highlight text events."""
+    lines: list[str] = []
+    for chunk in _group_words_into_chunks(aligned_words):
+        chunk_start = chunk[0]["start"]
+        chunk_end = chunk[-1]["end"]
+        plain_text = " ".join(_clean_display_word(word["text"]) for word in chunk)
+        lines.append(
+            f"Dialogue: 0,{_fmt_ass_time(chunk_start)},{_fmt_ass_time(chunk_end)},BoxBg,,0,0,0,,{plain_text}"
+        )
+        for active_idx, active_word in enumerate(chunk):
+            ev_start = active_word["start"]
+            if active_idx < len(chunk) - 1:
+                ev_end = max(active_word["end"], chunk[active_idx + 1]["start"])
+            else:
+                ev_end = active_word["end"]
+
+            rendered_parts = []
+            for j, word in enumerate(chunk):
+                tag = GOLD_TAG if j == active_idx else WHITE_TAG
+                rendered_parts.append(f"{tag}{_clean_display_word(word['text'])}")
+
+            lines.append(
+                f"Dialogue: 1,{_fmt_ass_time(ev_start)},{_fmt_ass_time(ev_end)},TextFg,,0,0,0,,{' '.join(rendered_parts)}"
+            )
+    return lines
+
+
 def transcribe_and_align(
     wav_path: Path,
     script_text: str,
@@ -249,27 +278,9 @@ def transcribe_and_align(
         _tokenize_script(script_text), whisper_words, total_duration
     )
 
-    # Build 3-word caption chunks with yellow active-word highlighting
-    lines = [ASS_HEADER]
-    for chunk in _group_words_into_chunks(aligned_words):
-        for active_idx, active_word in enumerate(chunk):
-            ev_start = active_word["start"]
-            if active_idx < len(chunk) - 1:
-                ev_end = max(active_word["end"], chunk[active_idx + 1]["start"])
-            else:
-                ev_end = active_word["end"]
+    lines = _build_dialogue_lines(aligned_words)
 
-            rendered_parts = []
-            for j, word in enumerate(chunk):
-                tag = GOLD_TAG if j == active_idx else WHITE_TAG
-                rendered_parts.append(f"{tag}{_clean_display_word(word['text'])}")
-
-            dialogue_text = " ".join(rendered_parts)
-            lines.append(
-                f"Dialogue: 0,{_fmt_ass_time(ev_start)},{_fmt_ass_time(ev_end)},Default,,0,0,0,,{dialogue_text}"
-            )
-
-    out_ass.write_text("\n".join(lines), encoding="utf-8")
+    out_ass.write_text("\n".join([ASS_HEADER, *lines]), encoding="utf-8")
 
     # Align storyboard scene cuts to the script word timestamps
     scene_word_counts = [max(1, len(_tokenize_script(scene.narration))) for scene in scenes]
