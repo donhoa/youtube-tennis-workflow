@@ -56,7 +56,7 @@ def generate_voiceover(script_text: str, out_wav: Path, voice: str = "Algenib") 
     audio_data = bytearray()
     mime_type = "audio/L16;rate=24000"
     chunks = client.models.generate_content_stream(
-        model="gemini-3.8-flash-tts",
+        model="gemini-3.8-flash-lite-tts",
         contents=[types.Content(role="user", parts=[text_part])],
         config=types.GenerateContentConfig(
             temperature=1,
