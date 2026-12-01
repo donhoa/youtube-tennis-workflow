@@ -96,10 +96,11 @@ python voiceover_matcher.py \
 
 ### 4. Generate Voiceover Audio (Gemini TTS)
 ```bash
-# Generate individual segment WAV files (defaults to Algenib voice + conversational style):
+# Generate individual segment WAV files (Algenib voice, gemini-3.8-flash-lite-tts, temperature 1.0,
+# speech style "warm and neutral delivery with micro-pauses"; script text is sent verbatim):
 python generate_voiceover.py --script /path/to/script.txt
 
-# Customize voice or tone:
+# Customize voice or style (--style none / TTS_STYLE="" disables it; TTS_TEMPERATURE overrides temperature):
 python generate_voiceover.py --script /path/to/script.txt --voice Puck
 python generate_voiceover.py --script /path/to/script.txt --style "High-energy match commentator"
 

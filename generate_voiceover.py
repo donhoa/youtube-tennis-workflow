@@ -9,8 +9,10 @@ Google Gemini's native Text-to-Speech API.
 
 Features:
 - Defaults to the "Algenib" gravelly/textured male voice (ideal for sports commentary).
-- Built-in conversational "Director's Note" by default for warm, natural,
-  non-robotic delivery.
+- Consistent delivery via Gemini's `speech_metadata.style` (default: "warm and
+  neutral delivery with micro-pauses") at temperature 1.0. The script text is sent
+  strictly verbatim. Override with --style / TTS_STYLE (empty or "none" disables)
+  and TTS_TEMPERATURE.
 - Defaults to the "Algenib" voice (gravelly/textured male tone).
 - Automatically splits script into paragraph chunks for stable generation.
 - Caches individual segment WAV files with SHA-256 hashes so you can edit
@@ -80,19 +82,40 @@ PREBUILT_VOICES = [
 ]
 
 DEFAULT_VOICE = "Algenib"
-DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
+DEFAULT_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_SAMPLE_RATE = 24000
 MANIFEST_FILENAME = "manifest.json"
 
-# Default Director's Note to steer Gemini TTS into a friendly, natural delivery
-DEFAULT_STYLE_PROMPT = (
-    "[Persona: Friendly, engaging YouTube video essayist and tennis commentator]\n"
-    "[Tone: Warm, conversational, natural, and authentic]\n"
-    "[Pacing: Relaxed with expressive vocal inflections and realistic pauses]\n"
-    "[Instruction: Speak directly to the audience like a knowledgeable friend sharing an intriguing story. "
-    "Avoid sounding like a robotic announcer or formal news broadcast.]\n\n"
-    "Read the following script:"
-)
+# AI Studio's "Friendly" preset, sent as speech_metadata.style (never as prompt text,
+# which the TTS model could read aloud).
+DEFAULT_TTS_STYLE = "warm and neutral delivery with micro-pauses"
+DEFAULT_TTS_TEMPERATURE = 1.0
+
+
+def resolve_style(cli_style: Optional[str] = None) -> str:
+    """CLI --style wins, then TTS_STYLE (unset -> default). Empty or 'none' disables."""
+    raw = cli_style if cli_style is not None else os.environ.get("TTS_STYLE")
+    if raw is None:
+        return DEFAULT_TTS_STYLE
+    raw = raw.strip()
+    return "" if raw.lower() == "none" else raw
+
+
+def resolve_temperature() -> float:
+    raw = (os.environ.get("TTS_TEMPERATURE") or "").strip()
+    return float(raw) if raw else DEFAULT_TTS_TEMPERATURE
+
+
+def build_text_part(text: str, style: Optional[str]):
+    """Builds the request Part; the text is always kept verbatim."""
+    from google.genai import types
+
+    if style:
+        return types.Part(
+            text=text,
+            speech_metadata=types.SpeechMetadata(style=style),
+        )
+    return types.Part.from_text(text=text)
 
 _CLIENT = None
 
@@ -148,9 +171,15 @@ def parse_script(content: str) -> List[str]:
     return paragraphs
 
 
-def compute_hash(text: str, voice: str, style_prompt: Optional[str]) -> str:
-    """Returns SHA-256 hash of text, voice, and style prompt for caching."""
-    payload = f"{voice}::{style_prompt or ''}::{text}"
+def compute_hash(
+    text: str,
+    voice: str,
+    style: Optional[str],
+    temperature: float = DEFAULT_TTS_TEMPERATURE,
+    model: str = DEFAULT_MODEL,
+) -> str:
+    """Returns SHA-256 hash of text, voice, style, temperature and model for caching."""
+    payload = f"{model}::{voice}::{temperature}::{style or ''}::{text}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -217,7 +246,8 @@ def generate_segment_audio(
     output_path: Path,
     voice: str = DEFAULT_VOICE,
     model: str = DEFAULT_MODEL,
-    style_prompt: Optional[str] = DEFAULT_STYLE_PROMPT,
+    style: Optional[str] = DEFAULT_TTS_STYLE,
+    temperature: float = DEFAULT_TTS_TEMPERATURE,
     max_retries: int = 5
 ) -> float:
     """
@@ -236,14 +266,12 @@ def generate_segment_audio(
     )
 
     config = types.GenerateContentConfig(
+        temperature=temperature,
         response_modalities=["AUDIO"],
         speech_config=speech_config,
     )
 
-    if style_prompt and style_prompt.strip().lower() != "none":
-        prompt = f"{style_prompt}\n\n{text}"
-    else:
-        prompt = text
+    prompt = [types.Content(role="user", parts=[build_text_part(text, style)])]
 
     last_error = None
     for attempt in range(1, max_retries + 1):
@@ -356,8 +384,11 @@ def main():
     parser.add_argument(
         "--style",
         type=str,
-        default=DEFAULT_STYLE_PROMPT,
-        help="Director's style instruction prompt. Defaults to a friendly, conversational tone (pass 'none' to disable)."
+        default=None,
+        help=(
+            f"Speech style sent as speech_metadata.style (default: '{DEFAULT_TTS_STYLE}', "
+            "or the TTS_STYLE env var; pass 'none' to disable). Temperature: TTS_TEMPERATURE env (default 1.0)."
+        )
     )
     parser.add_argument(
         "--segments",
@@ -419,16 +450,20 @@ def main():
         sys.exit(1)
 
     total_words = sum(len(p.split()) for p in paragraphs)
-    has_custom_style = args.style and args.style.strip().lower() != "none"
-    style_label = "Conversational (Director's Note active)" if has_custom_style else "Raw recitation (none)"
+    style = resolve_style(args.style)
+    temperature = resolve_temperature()
+    resolved_model = resolve_model_name(args.model)
+    style_label = style or "<none>"
 
     print("=" * 60)
     print("🎙️  Tennis Voiceover Generator (Gemini TTS)")
     print("=" * 60)
     print(f"📄 Script:       {script_path} ({len(paragraphs)} paragraphs, ~{total_words} words)")
     print(f"🗣️  Voice:        {args.voice}")
-    print(f"🤖 Model:        {resolve_model_name(args.model)}")
+    print(f"🤖 Model:        {resolved_model}")
     print(f"🎭 Style:        {style_label}")
+    print(f"🌡️  Temperature:  {temperature}")
+    print(f"TTS config: voice={args.voice}, temperature={temperature}, style={style or '<none>'}")
     print(f"📁 Output Dir:   {output_dir}")
     print("=" * 60)
 
@@ -475,7 +510,13 @@ def main():
             except Exception:
                 seg_path = legacy_seg_path
 
-        text_hash = compute_hash(text, voice=args.voice, style_prompt=args.style)
+        text_hash = compute_hash(
+            text,
+            voice=args.voice,
+            style=style,
+            temperature=temperature,
+            model=resolved_model,
+        )
         word_count = len(text.split())
 
         is_targeted = target_segments is not None and idx in target_segments
@@ -542,7 +583,8 @@ def main():
                     output_path=seg_path,
                     voice=args.voice,
                     model=args.model,
-                    style_prompt=args.style
+                    style=style,
+                    temperature=temperature,
                 )
                 print(f"     ↳ Saved {seg_filename} ({duration:.1f}s)")
                 # Delay between API calls to prevent bursting rate limits
@@ -568,8 +610,9 @@ def main():
     updated_manifest = {
         "script_file": str(script_path.resolve()),
         "voice": args.voice,
-        "model": resolve_model_name(args.model),
-        "style_prompt": args.style,
+        "model": resolved_model,
+        "style": style,
+        "temperature": temperature,
         "total_segments": len(segment_records),
         "total_words": total_words,
         "segments": segment_records
