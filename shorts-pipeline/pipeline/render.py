@@ -1,7 +1,14 @@
 import subprocess
 from pathlib import Path
 
-TRANSITIONS = ["smoothleft", "smoothright", "smoothup", "slideleft", "slideright"]
+TRANSITIONS = [
+    "smoothleft",
+    "smoothright",
+    "smoothup",
+    "slideleft",
+    "slideright",
+    "zoomin",
+]
 
 
 def render_short(
