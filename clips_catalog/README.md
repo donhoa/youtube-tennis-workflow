@@ -1,0 +1,53 @@
+# Tennis clips cataloger
+
+This standalone pipeline labels raw tennis cuts with Gemini, stores a resumable catalog, and exports a DaVinci Resolve metadata CSV. The JSON catalog is the source of truth; the CSV is regenerated from it and should not be edited directly.
+
+## Library layout
+
+Choose a library directory outside the repository so media and generated output stay local:
+
+```text
+tennis-library/
+├── 01_Unprocessed/       # Add raw video files here
+├── 02_Cataloged/         # Processed files, grouped by the first player slug
+│   ├── alcaraz/
+│   └── _unassigned/
+├── catalog.json          # Catalog and processing checkpoint
+└── metadata.csv          # Resolve import generated from catalog.json
+```
+
+The script creates the two folders and an initial catalog as needed. Supported input extensions include MP4, MOV, MKV, AVI, M4V, MPEG, MPG, and WebM. Processed names use stable sequential IDs (`TEN-000001_<original-name>`); file hashes are stored before files are moved. Clips without identified players go into `_unassigned`.
+
+## Setup and run
+
+Use Python 3.10 or later, install this pipeline's dependencies, and set a Gemini API key:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r clips_catalog/requirements.txt
+export GEMINI_API_KEY="your-api-key"
+python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
+```
+
+The default model is `gemini-2.5-flash`; override it with `--model`. The default pause between clips is 1.5 seconds (`--pause`), and transient 429/RESOURCE_EXHAUSTED, 5xx, and timeout errors are retried up to six times (`--max-retries`) with capped exponential backoff and jitter. Each successful clip is checkpointed to `catalog.json`. Gemini temporary uploads are deleted after each clip.
+
+For a first run, put about 50 representative clips in `01_Unprocessed/` as a pilot. Inspect the resulting tags and edit `catalog.json` if needed. Then run:
+
+```bash
+python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --sync-only
+```
+
+`--sync-only` skips Gemini and rebuilds `metadata.csv` from the catalog, making it safe to regenerate after manual catalog edits. Keep the JSON structure and strict metadata enums valid.
+
+## DaVinci Resolve
+
+Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. The CSV uses the exact headers `Clip Name`, `Keywords`, and `Description`; keywords are comma-separated in the CSV cell.
+
+Smart Bin keyword conventions are intentionally distinct:
+
+- Players: `player-<slug>` (for example, `player-alcaraz`)
+- Court surfaces/locations: `court-clay`, `court-grass`, `court-hard`, `court-indoor`, or `court-outdoor`
+- Shot actions: `shot-forehand`, `shot-backhand`, `shot-serve`, `shot-return`, `shot-drop-shot`, or `shot-volley`
+
+Other action tags such as rally, celebration, or interview remain in `catalog.json` but are not emitted as Smart Bin keywords. All identified players are retained in the catalog and CSV keywords; the first player determines the destination folder.
