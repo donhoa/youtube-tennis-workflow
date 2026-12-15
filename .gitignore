@@ -55,6 +55,12 @@ token.json
 /media/
 /voiceovers/
 
+# Local clips catalog library and generated metadata
+clips_catalog/01_Unprocessed/
+clips_catalog/02_Cataloged/
+clips_catalog/catalog.json
+clips_catalog/metadata.csv
+
 # AI Model Caches
 .cache/
 *.pt

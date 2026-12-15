@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Catalog raw tennis clips with Gemini and export Resolve metadata."""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import time
+from enum import Enum
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+MODEL = "gemini-2.5-flash"
+CSV_HEADERS = ["Clip Name", "Keywords", "Description"]
+VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
+CLIP_ID_PATTERN = re.compile(r"^TEN-(\d{6})$")
+PLAYER_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+class Pacing(str, Enum):
+    FAST = "fast-pace"
+    MEDIUM = "medium-pace"
+    CALM = "calm-pace"
+
+
+class ClipFormat(str, Enum):
+    SINGLE_SHOT = "single-shot"
+    SLOWMO = "slowmo"
+    REALTIME = "realtime"
+
+
+class Framing(str, Enum):
+    WIDE = "wide-shot"
+    MEDIUM = "medium-shot"
+    CLOSE_UP = "close-up"
+    CLEAN_SPACE = "clean-space"
+    SCOREBUG_HEAVY = "scorebug-heavy"
+
+
+class CourtSurface(str, Enum):
+    CLAY = "court-clay"
+    GRASS = "court-grass"
+    HARD = "court-hard"
+    INDOOR = "court-indoor"
+    OUTDOOR = "court-outdoor"
+
+
+class Setting(str, Enum):
+    GRAND_SLAM = "grand-slam"
+    MASTERS_1000 = "masters-1000"
+    PRESS_ROOM = "press-room"
+    ON_COURT = "on-court"
+    TUNNEL = "tunnel"
+
+
+class Action(str, Enum):
+    FOREHAND = "shot-forehand"
+    BACKHAND = "shot-backhand"
+    SERVE = "shot-serve"
+    RETURN = "shot-return"
+    DROP_SHOT = "shot-drop-shot"
+    VOLLEY = "shot-volley"
+    RALLY = "rally"
+    CELEBRATION = "celebration"
+    FRUSTRATION = "frustration"
+    TROPHY = "trophy"
+    HANDSHAKE = "handshake"
+    INTERVIEW = "interview"
+
+
+class Confidence(str, Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+class ClipMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    is_quick_cuts: bool = Field(description="Whether the clip uses quick cuts.")
+    pacing: Pacing
+    format: ClipFormat
+    cinematic: bool
+    hero_shot: bool
+    framing: list[Framing]
+    players: list[str] = Field(description="Lowercase player last names or slugs.")
+    court_surface: list[CourtSurface]
+    setting: list[Setting]
+    actions: list[Action]
+    description: str = Field(
+        min_length=1,
+        description=(
+            "One or two sentences describing only visible content, for matching "
+            "scripts to clips. Say 'return of serve' when shot-return applies."
+        ),
+    )
+    confidence: Confidence
+    needs_review: bool
+
+    @field_validator("players")
+    @classmethod
+    def player_names_are_slugs(cls, players: list[str]) -> list[str]:
+        for player in players:
+            if not PLAYER_SLUG_PATTERN.fullmatch(player):
+                raise ValueError("players must be lowercase names/slugs using letters, digits, and hyphens")
+        return players
+
+    @model_validator(mode="after")
+    def description_matches_actions(self):
+        sentences = re.findall(r"[.!?](?=[\"')\]]*(?:\s|$))", self.description.strip())
+        if not 1 <= len(sentences) <= 2:
+            raise ValueError("description must contain one or two sentences")
+        if Action.RETURN in self.actions and "return of serve" not in self.description.lower():
+            raise ValueError("description must include 'return of serve' when shot-return applies")
+        return self
+
+
+TAGGING_PROMPT = """Analyze this tennis video using only visible content. Do not infer audio, rights,
+watermarks, resolution, or other technical video properties.
+
+Return metadata matching the supplied schema exactly. Use lowercase player last names or slugs.
+The description must be one or two concise visual sentences that help match a script to the clip.
+When the shot-return action applies, include the exact phrase "return of serve" in the description.
+Use empty lists when a list field has no confidently applicable values. Set needs_review true and
+confidence low when important details are uncertain. Do not add fields outside the schema.
+"""
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Catalog raw tennis clips with Gemini and export DaVinci Resolve metadata."
+    )
+    parser.add_argument(
+        "--library-dir",
+        required=True,
+        type=Path,
+        help="Library root containing 01_Unprocessed/, 02_Cataloged/, catalog.json, and metadata.csv.",
+    )
+    parser.add_argument("--model", default=MODEL, help=f"Gemini model (default: {MODEL}).")
+    parser.add_argument("--pause", type=float, default=1.5, help="Seconds to pause between clips (default: 1.5).")
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=6,
+        help="Retries after transient Gemini errors (default: 6).",
+    )
+    parser.add_argument(
+        "--sync-only",
+        action="store_true",
+        help="Skip Gemini and regenerate metadata.csv from catalog.json.",
+    )
+    args = parser.parse_args()
+    if args.pause < 0:
+        parser.error("--pause must be zero or greater")
+    if args.max_retries < 0:
+        parser.error("--max-retries must be zero or greater")
+    return args
+
+
+def is_transient_error(error: Exception) -> bool:
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(error, "code", None)
+    try:
+        status_code = int(status)
+    except (TypeError, ValueError):
+        status_code = None
+    if status_code == 429 or (status_code is not None and 500 <= status_code <= 599):
+        return True
+
+    message = f"{type(error).__name__} {error}".lower()
+    if "resource_exhausted" in message or "429" in message:
+        return True
+    if re.search(r"\b5\d\d\b", message):
+        return True
+    return any(token in message for token in ("timeout", "timed out", "deadline exceeded"))
+
+
+def call_with_retry(operation, max_retries: int):
+    for retry_number in range(max_retries + 1):
+        try:
+            return operation()
+        except Exception as error:
+            if not is_transient_error(error) or retry_number >= max_retries:
+                raise
+            ceiling = min(90.0, 3.0 * (2**retry_number))
+            delay = min(90.0, random.uniform(ceiling * 0.5, ceiling * 1.5))
+            print(
+                f"Transient Gemini error ({error}); retrying in {delay:.1f}s "
+                f"({retry_number + 1}/{max_retries}).",
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def create_client():
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is not set; export it before processing clips.")
+    try:
+        from google import genai
+    except ImportError as error:
+        raise RuntimeError("google-genai is not installed; run pip install -r clips_catalog/requirements.txt.") from error
+    return genai.Client()
+
+
+def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> ClipMetadata:
+    from google.genai import types
+
+    uploaded_file = call_with_retry(
+        lambda: client.files.upload(file=str(clip_path)),
+        max_retries,
+    )
+    try:
+        state = getattr(uploaded_file.state, "name", str(uploaded_file.state)).upper()
+        while state == "PROCESSING":
+            time.sleep(1)
+            uploaded_file = call_with_retry(
+                lambda: client.files.get(name=uploaded_file.name),
+                max_retries,
+            )
+            state = getattr(uploaded_file.state, "name", str(uploaded_file.state)).upper()
+        if state == "FAILED":
+            raise RuntimeError(
+                f"Gemini could not process {clip_path.name}: "
+                f"{getattr(uploaded_file, 'error', 'unknown processing error')}"
+            )
+
+        response = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=[uploaded_file, TAGGING_PROMPT],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ClipMetadata,
+                    temperature=0.1,
+                ),
+            ),
+            max_retries,
+        )
+        if getattr(response, "parsed", None) is not None:
+            parsed = response.parsed
+            if isinstance(parsed, ClipMetadata):
+                return parsed
+            return ClipMetadata.model_validate_json(json.dumps(parsed))
+        if not getattr(response, "text", None):
+            raise RuntimeError(f"Gemini returned no structured response for {clip_path.name}.")
+        return ClipMetadata.model_validate_json(response.text)
+    finally:
+        try:
+            call_with_retry(
+                lambda: client.files.delete(name=uploaded_file.name),
+                max_retries,
+            )
+        except Exception as error:
+            print(f"Warning: could not delete Gemini upload {uploaded_file.name}: {error}", flush=True)
+
+
+def load_catalog(catalog_path: Path) -> dict:
+    if not catalog_path.exists():
+        return {"version": 1, "clips": []}
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"Could not read catalog {catalog_path}: {error}") from error
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("clips"), list):
+        raise ValueError(f"{catalog_path} must be a JSON object with a 'clips' list.")
+    return catalog
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    temp_path = path.with_name(f"{path.name}.{random.getrandbits(64):016x}.tmp")
+    created = False
+    try:
+        with temp_path.open("x", encoding="utf-8", newline="\n") as file:
+            created = True
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        temp_path.replace(path)
+    except OSError:
+        if created and temp_path.exists():
+            temp_path.unlink()
+        raise
+
+
+def metadata_for(entry: dict) -> ClipMetadata:
+    metadata = entry.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Catalog entry {entry.get('clip_id', '<unknown>')} has no metadata object.")
+    try:
+        return ClipMetadata.model_validate_json(json.dumps(metadata))
+    except Exception as error:
+        raise ValueError(f"Invalid metadata for {entry.get('clip_id', '<unknown>')}: {error}") from error
+
+
+def keywords_for(metadata: ClipMetadata) -> str:
+    keywords = [f"player-{player}" for player in metadata.players]
+    keywords.extend(surface.value for surface in metadata.court_surface)
+    keywords.extend(action.value for action in metadata.actions if action.value.startswith("shot-"))
+    return ", ".join(dict.fromkeys(keywords))
+
+
+def export_metadata(catalog: dict, csv_path: Path) -> None:
+    rows = []
+    for entry in catalog["clips"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Every catalog entry must be a JSON object.")
+        metadata = metadata_for(entry)
+        clip_name = entry.get("clip_name")
+        if not isinstance(clip_name, str) or not clip_name:
+            raise ValueError(f"Catalog entry {entry.get('clip_id', '<unknown>')} is missing clip_name.")
+        rows.append(
+            {
+                "Clip Name": clip_name,
+                "Keywords": keywords_for(metadata),
+                "Description": metadata.description,
+            }
+        )
+    with csv_path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=CSV_HEADERS, extrasaction="raise")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def next_clip_id(clips: list[dict]) -> str:
+    highest = 0
+    for entry in clips:
+        clip_id = entry.get("clip_id") if isinstance(entry, dict) else None
+        match = CLIP_ID_PATTERN.fullmatch(clip_id) if isinstance(clip_id, str) else None
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"TEN-{highest + 1:06d}"
+
+
+def copy_without_overwrite(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with source.open("rb") as source_file, destination.open("xb") as destination_file:
+            created = True
+            shutil.copyfileobj(source_file, destination_file)
+        shutil.copystat(source, destination)
+    except Exception:
+        if created and destination.exists():
+            destination.unlink()
+        raise
+
+
+def process_library(library_dir: Path, model: str, pause: float, max_retries: int) -> None:
+    unprocessed_dir = library_dir / "01_Unprocessed"
+    cataloged_dir = library_dir / "02_Cataloged"
+    unprocessed_dir.mkdir(parents=True, exist_ok=True)
+    cataloged_dir.mkdir(parents=True, exist_ok=True)
+    catalog_path = library_dir / "catalog.json"
+    csv_path = library_dir / "metadata.csv"
+    catalog = load_catalog(catalog_path)
+    if not catalog_path.exists():
+        atomic_write_json(catalog_path, catalog)
+
+    video_files = sorted(
+        path for path in unprocessed_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
+    )
+    if not video_files:
+        export_metadata(catalog, csv_path)
+        print(f"No unprocessed video clips found. Metadata synced to {csv_path}.")
+        return
+
+    client = create_client()
+
+    for index, clip_path in enumerate(video_files, start=1):
+        print(f"[{index}/{len(video_files)}] Analyzing {clip_path.name}...", flush=True)
+        file_hash = sha256_file(clip_path)
+
+        metadata = analyze_clip(client, clip_path, model, max_retries)
+        clip_id = next_clip_id(catalog["clips"])
+        clip_name = f"{clip_id}_{clip_path.name}"
+        player_folder = metadata.players[0] if metadata.players else "_unassigned"
+        destination = cataloged_dir / player_folder / clip_name
+        if destination.exists():
+            raise FileExistsError(f"Refusing to overwrite existing clip: {destination}")
+
+        copy_without_overwrite(clip_path, destination)
+        relative_path = destination.relative_to(library_dir).as_posix()
+        catalog["clips"].append(
+            {
+                "clip_id": clip_id,
+                "original_name": clip_path.name,
+                "clip_name": clip_name,
+                "sha256": file_hash,
+                "relative_path": relative_path,
+                "metadata": metadata.model_dump(mode="json"),
+            }
+        )
+        try:
+            atomic_write_json(catalog_path, catalog)
+        except Exception:
+            destination.unlink()
+            raise
+        clip_path.unlink()
+        export_metadata(catalog, csv_path)
+        print(f"Cataloged as {clip_id}: {relative_path}", flush=True)
+        if index < len(video_files) and pause:
+            time.sleep(pause)
+
+
+def main() -> None:
+    args = parse_args()
+    library_dir = args.library_dir.expanduser().resolve()
+    if args.sync_only:
+        catalog_path = library_dir / "catalog.json"
+        if not catalog_path.is_file():
+            raise FileNotFoundError(f"Catalog not found: {catalog_path}")
+        export_metadata(load_catalog(catalog_path), library_dir / "metadata.csv")
+        print(f"Metadata exported to {library_dir / 'metadata.csv'}.")
+        return
+    process_library(library_dir, args.model, args.pause, args.max_retries)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        raise SystemExit(f"Error: {error}") from error
