@@ -51,19 +51,13 @@ Player folders and player keywords use canonical full-name slugs, such as `janni
 names in catalog records are normalized to these canonical names and their keywords are rebuilt; existing files
 are not moved between folders.
 
-To populate clip durations separately, install `ffprobe` and run:
-
-```bash
-python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --populate-durations
-```
-
-The duration post-pass reads catalog records, resolves each `relative_path` from the library directory, and stores
-the media duration rounded to hundredths of a second as `duration_sec`. Existing numeric values are left unchanged;
-add `--force-durations` to recompute them. Missing `ffprobe`, unreadable files, and invalid media leave a blank
-duration in the CSV without stopping the pass. The catalog is atomically checkpointed only when durations change.
-Duration collection is opt-in and does not run during ordinary tagging or `--sync-only`; the two modes can be
-combined explicitly. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`, `Duration (s)`,
-and `Year`.
+At the end of each tagging run and during `--sync-only`, the script automatically checks cataloged clips with
+`ffprobe` and fills missing `duration_sec` values from each record's library-relative `relative_path`. Durations
+are rounded to hundredths of a second; existing numeric values are left unchanged unless `--force-durations` is
+provided. Install `ffprobe` (included with FFmpeg) for duration metadata. Missing `ffprobe`, unreadable files, and
+invalid media leave unavailable durations blank in the CSV without stopping the run. The catalog is atomically
+checkpointed when a duration changes. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`,
+`Duration (s)`, and `Year`.
 
 ## DaVinci Resolve
 

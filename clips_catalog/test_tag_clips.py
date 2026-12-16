@@ -36,16 +36,16 @@ class ModelDefaultTests(unittest.TestCase):
         ):
             self.assertEqual("custom-model", parse_args().model)
 
-    def test_duration_options_are_available_and_force_requires_population(self):
-        with patch(
-            "sys.argv",
-            ["tag_clips.py", "--library-dir", "/tmp/library", "--duration-post-pass"],
-        ):
-            self.assertTrue(parse_args().populate_durations)
-
+    def test_force_durations_is_available_without_population_opt_in(self):
         with patch(
             "sys.argv",
             ["tag_clips.py", "--library-dir", "/tmp/library", "--force-durations"],
+        ):
+            self.assertTrue(parse_args().force_durations)
+
+        with patch(
+            "sys.argv",
+            ["tag_clips.py", "--library-dir", "/tmp/library", "--populate-durations"],
         ):
             with self.assertRaises(SystemExit):
                 parse_args()
@@ -158,7 +158,7 @@ class DurationPostPassTests(unittest.TestCase):
 
             with patch(
                 "sys.argv",
-                ["tag_clips.py", "--library-dir", str(library), "--populate-durations"],
+                ["tag_clips.py", "--library-dir", str(library)],
             ), patch(
                 "clips_catalog.tag_clips.subprocess.run",
                 side_effect=ffprobe_results,
@@ -198,7 +198,7 @@ class DurationPostPassTests(unittest.TestCase):
             (library / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
             with patch(
                 "sys.argv",
-                ["tag_clips.py", "--library-dir", str(library), "--populate-durations"],
+                ["tag_clips.py", "--library-dir", str(library)],
             ), patch("clips_catalog.tag_clips.get_clip_duration_sec") as get_duration, patch(
                 "clips_catalog.tag_clips.atomic_write_json"
             ) as write_catalog:
@@ -350,11 +350,18 @@ class PlayerSlugTests(unittest.TestCase):
             )
             with patch("clips_catalog.tag_clips.create_client"), patch(
                 "clips_catalog.tag_clips.analyze_clip", return_value=metadata
-            ):
+            ), patch(
+                "clips_catalog.tag_clips.get_clip_duration_sec",
+                return_value=18.75,
+            ) as get_duration:
                 process_library(library, "test-model", pause=0, max_retries=0)
 
             catalog = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
             record = catalog["clips"][0]
+            self.assertEqual(18.75, record["duration_sec"])
+            get_duration.assert_called_once_with(
+                library / "02_Cataloged/jannik-sinner/TEN-000001_sample.mp4"
+            )
             self.assertEqual(2019, record["year"])
             self.assertEqual(2019, record["metadata"]["year"])
             self.assertEqual(["jannik-sinner"], record["metadata"]["players"])
@@ -452,7 +459,7 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
         self.assertNotIn("slam-wimbledon", keywords)
         self.assertFalse(any(keyword.startswith("slam-") for keyword in keywords))
 
-    def test_sync_only_rebuilds_catalog_and_metadata_csv(self):
+    def test_sync_only_rebuilds_catalog_and_populates_duration_automatically(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             library = Path(temp_dir)
             metadata = self.valid_payload(players=["alcaraz", "sinner"])
@@ -461,6 +468,7 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
                 "clips": [{
                     "clip_id": "TEN-000001",
                     "clip_name": "TEN-000001_sample.mp4",
+                    "relative_path": "02_Cataloged/_unassigned/TEN-000001_sample.mp4",
                     "description": "Preserve me",
                     "grand_slam": "slam-wimbledon",
                     "players": ["alcaraz", "sinner"],
@@ -476,11 +484,18 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
             with patch(
                 "sys.argv",
                 ["tag_clips.py", "--library-dir", str(library), "--sync-only"],
-            ):
+            ), patch(
+                "clips_catalog.tag_clips.get_clip_duration_sec",
+                return_value=13.42,
+            ) as get_duration:
                 main()
 
             updated = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
             record = updated["clips"][0]
+            self.assertEqual(13.42, record["duration_sec"])
+            get_duration.assert_called_once_with(
+                (library / "02_Cataloged/_unassigned/TEN-000001_sample.mp4").resolve()
+            )
             self.assertEqual("Preserve me", record["description"])
             self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["players"])
             self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["metadata"]["players"])
