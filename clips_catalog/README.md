@@ -43,6 +43,9 @@ During `--sync-only`, the script rebuilds each record's `keywords` list from str
 catalog atomically before regenerating `metadata.csv`. Legacy records without `grand_slam` remain valid and
 produce no Grand Slam tag. Generated descriptions must name every identified player; generic phrasing is used
 only when no players are identified.
+The optional `year` field records a four-digit year only when it is clearly visible in the clip; otherwise it is
+null. A manually entered non-null catalog year is retained by `--sync-only`, which also rebuilds its
+`year-<YYYY>` keyword. Older records without a year remain valid and export a blank Year value.
 Player folders and player keywords use canonical full-name slugs, such as `jannik-sinner` and `carlos-alcaraz`
 (`player-jannik-sinner` and `player-carlos-alcaraz` in keywords). During `--sync-only`, legacy last-name player
 names in catalog records are normalized to these canonical names and their keywords are rebuilt; existing files
@@ -59,7 +62,8 @@ the media duration rounded to hundredths of a second as `duration_sec`. Existing
 add `--force-durations` to recompute them. Missing `ffprobe`, unreadable files, and invalid media leave a blank
 duration in the CSV without stopping the pass. The catalog is atomically checkpointed only when durations change.
 Duration collection is opt-in and does not run during ordinary tagging or `--sync-only`; the two modes can be
-combined explicitly. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`, and `Duration (s)`.
+combined explicitly. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`, `Duration (s)`,
+and `Year`.
 
 ## DaVinci Resolve
 

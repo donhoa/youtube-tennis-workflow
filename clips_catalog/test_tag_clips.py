@@ -175,7 +175,7 @@ class DurationPostPassTests(unittest.TestCase):
             with (library / "metadata.csv").open(encoding="utf-8", newline="") as csv_file:
                 reader = csv.DictReader(csv_file)
                 self.assertEqual(
-                    ["Clip Name", "Keywords", "Description", "Duration (s)"],
+                    ["Clip Name", "Keywords", "Description", "Duration (s)", "Year"],
                     reader.fieldnames,
                 )
                 rows = list(reader)
@@ -251,6 +251,10 @@ class GeminiResponseSchemaTests(unittest.TestCase):
         invalid_enum = {**payload, "pacing": "unrecognized-pace"}
         with self.assertRaises(ValidationError):
             ClipMetadata.model_validate_json(json.dumps(invalid_enum))
+
+    def test_year_prompt_requires_clear_four_digit_visual_evidence(self):
+        self.assertIn("four-digit year is explicitly visible or unmistakable", TAGGING_PROMPT)
+        self.assertIn("Return year null when it is uncertain or not shown", TAGGING_PROMPT)
 
     def test_description_prompt_and_schema_require_names_for_identified_players(self):
         instruction = "explicitly name every player identified in players"
@@ -338,6 +342,7 @@ class PlayerSlugTests(unittest.TestCase):
                     "court_surface": [],
                     "setting": [],
                     "actions": [],
+                    "year": 2019,
                     "description": "Jannik Sinner prepares to serve.",
                     "confidence": "high",
                     "needs_review": False,
@@ -350,9 +355,12 @@ class PlayerSlugTests(unittest.TestCase):
 
             catalog = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
             record = catalog["clips"][0]
+            self.assertEqual(2019, record["year"])
+            self.assertEqual(2019, record["metadata"]["year"])
             self.assertEqual(["jannik-sinner"], record["metadata"]["players"])
             self.assertEqual("02_Cataloged/jannik-sinner/TEN-000001_sample.mp4", record["relative_path"])
             self.assertIn("player-jannik-sinner", record["keywords"])
+            self.assertIn("year-2019", record["keywords"])
 
 
 class GrandSlamAndKeywordTests(unittest.TestCase):
@@ -376,6 +384,38 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
         payload.update(overrides)
         return payload
 
+    def test_year_is_optional_nullable_and_bounded(self):
+        year_schema = GeminiClipAnalysis.model_json_schema()["properties"]["year"]
+        integer_schema, null_schema = year_schema["anyOf"]
+        self.assertEqual({"type": "integer", "minimum": 1950, "maximum": 2100}, integer_schema)
+        self.assertEqual({"type": "null"}, null_schema)
+        self.assertNotIn("year", GeminiClipAnalysis.model_json_schema()["required"])
+
+        earliest = GeminiClipAnalysis.model_validate_json(
+            json.dumps(self.valid_payload(year=1950))
+        )
+        latest = GeminiClipAnalysis.model_validate_json(
+            json.dumps(self.valid_payload(year=2100))
+        )
+        self.assertEqual(1950, earliest.year)
+        self.assertEqual(2100, latest.year)
+        self.assertIsNone(
+            GeminiClipAnalysis.model_validate_json(
+                json.dumps(self.valid_payload(year=None))
+            ).year
+        )
+        missing_year = self.valid_payload()
+        missing_year.pop("year", None)
+        self.assertIsNone(
+            GeminiClipAnalysis.model_validate_json(json.dumps(missing_year)).year
+        )
+
+        for year in (1949, 2101, True, 2019.0):
+            with self.subTest(year=year), self.assertRaises(ValidationError):
+                GeminiClipAnalysis.model_validate_json(
+                    json.dumps(self.valid_payload(year=year))
+                )
+
     def test_grand_slam_enum_and_nullable_compatibility(self):
         analysis = GeminiClipAnalysis.model_validate_json(
             json.dumps(self.valid_payload())
@@ -397,10 +437,11 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
 
     def test_build_keywords_includes_grand_slam_and_deduplicates(self):
         analysis = GeminiClipAnalysis.model_validate_json(
-            json.dumps(self.valid_payload())
+            json.dumps(self.valid_payload(year=2019))
         )
         keywords = build_keywords(analysis)
         self.assertIn("slam-wimbledon", keywords)
+        self.assertIn("year-2019", keywords)
         self.assertIn("cinematic", keywords)
         self.assertIn("quick-cuts", keywords)
         self.assertEqual(len(keywords), len(set(keywords)))
@@ -423,6 +464,7 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
                     "description": "Preserve me",
                     "grand_slam": "slam-wimbledon",
                     "players": ["alcaraz", "sinner"],
+                    "year": 2018,
                     "metadata": metadata,
                 }],
             }
@@ -442,7 +484,9 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
             self.assertEqual("Preserve me", record["description"])
             self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["players"])
             self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["metadata"]["players"])
+            self.assertEqual(2018, record["year"])
             self.assertIn("slam-wimbledon", record["keywords"])
+            self.assertIn("year-2018", record["keywords"])
             self.assertIn("player-carlos-alcaraz", record["keywords"])
             self.assertIn("player-jannik-sinner", record["keywords"])
             self.assertNotIn("player-alcaraz", record["keywords"])
@@ -456,6 +500,57 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
                 rows = list(csv.DictReader(csv_file))
             self.assertEqual(1, len(rows))
             self.assertIn("slam-wimbledon", rows[0]["Keywords"])
+            self.assertEqual("2018", rows[0]["Year"])
+
+    def test_sync_only_supports_missing_and_null_years_and_migrates_metadata_year(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            library = Path(temp_dir)
+            legacy_metadata = self.valid_payload(grand_slam=None)
+            legacy_metadata.pop("year", None)
+            null_metadata = self.valid_payload(grand_slam=None, year=None)
+            catalog = {
+                "version": 1,
+                "clips": [
+                    {
+                        "clip_id": "TEN-000001",
+                        "clip_name": "legacy.mp4",
+                        "metadata": legacy_metadata,
+                    },
+                    {
+                        "clip_id": "TEN-000002",
+                        "clip_name": "null.mp4",
+                        "year": None,
+                        "metadata": null_metadata,
+                    },
+                    {
+                        "clip_id": "TEN-000003",
+                        "clip_name": "metadata-year.mp4",
+                        "metadata": self.valid_payload(grand_slam=None, year=2020),
+                    },
+                ],
+            }
+            (library / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+
+            with patch(
+                "sys.argv",
+                ["tag_clips.py", "--library-dir", str(library), "--sync-only"],
+            ):
+                main()
+
+            updated = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
+            self.assertIsNone(updated["clips"][0]["year"])
+            self.assertIsNone(updated["clips"][1]["year"])
+            self.assertEqual(2020, updated["clips"][2]["year"])
+            self.assertNotIn("year-", " ".join(updated["clips"][0]["keywords"]))
+            self.assertNotIn("year-", " ".join(updated["clips"][1]["keywords"]))
+            self.assertIn("year-2020", updated["clips"][2]["keywords"])
+            with (library / "metadata.csv").open(
+                "r",
+                encoding="utf-8",
+                newline="",
+            ) as csv_file:
+                rows = list(csv.DictReader(csv_file))
+            self.assertEqual(["", "", "2020"], [row["Year"] for row in rows])
 
 
 if __name__ == "__main__":

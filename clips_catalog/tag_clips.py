@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 MODEL = "gemini-3.5-flash-lite"
-CSV_HEADERS = ["Clip Name", "Keywords", "Description", "Duration (s)"]
+CSV_HEADERS = ["Clip Name", "Keywords", "Description", "Duration (s)", "Year"]
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 CLIP_ID_PATTERN = re.compile(r"^TEN-(\d{6})$")
 PLAYER_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:[ -][a-z0-9]+)*$")
@@ -128,6 +128,12 @@ class GeminiClipAnalysis(BaseModel):
         default=None,
         description="Specific Grand Slam tournament (Australian Open, French Open / Roland Garros, Wimbledon, or US Open) if clearly identifiable from court branding, backdrops, towels, or scorebugs; otherwise null.",
     )
+    year: Optional[int] = Field(
+        default=None,
+        ge=1950,
+        le=2100,
+        description="Four-digit year only if clearly visible on screen, scorebug, court backdrop, or graphics; otherwise null.",
+    )
     framing: list[Framing]
     players: list[str] = Field(
         description="Full lowercase player names, for example 'jannik sinner' or 'carlos alcaraz'."
@@ -200,6 +206,8 @@ Use generic phrasing only when players is empty; do not omit an identified playe
 When the tournament is clearly identifiable from visual cues such as court branding, backdrops,
 towels, or scorebugs, detect the specific Grand Slam: Australian Open, French Open / Roland Garros,
 Wimbledon, or US Open. Return grand_slam null when the tournament is uncertain or is not a Grand Slam.
+Set year only when a four-digit year is explicitly visible or unmistakable in on-screen text, a
+scorebug, court backdrop, or graphics. Return year null when it is uncertain or not shown.
 The description must be one or two concise visual sentences that help match a script to the clip.
 When the shot-return action applies, include the exact phrase "return of serve" in the description.
 Use empty lists when a list field has no confidently applicable values. Set needs_review true and
@@ -283,6 +291,23 @@ def is_valid_duration(value) -> bool:
         return math.isfinite(value) and value >= 0
     except OverflowError:
         return False
+
+
+def is_valid_year(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1950 <= value <= 2100
+
+
+def year_for_record(rec: dict) -> Optional[int]:
+    year = rec.get("year")
+    metadata = rec.get("metadata")
+    if year is None and isinstance(metadata, dict):
+        year = metadata.get("year")
+    if year is not None and not is_valid_year(year):
+        raise ValueError(
+            f"Catalog entry {rec.get('clip_id', '<unknown>')} has invalid year; "
+            "expected an integer from 1950 to 2100 or null."
+        )
+    return year
 
 
 def populate_clip_durations(catalog: dict, library_dir: Path, force: bool = False) -> bool:
@@ -455,6 +480,8 @@ def build_keywords(analysis: GeminiClipAnalysis) -> List[str]:
         keywords.append("cinematic")
     if analysis.hero_shot:
         keywords.append("hero-shot")
+    if analysis.year is not None:
+        keywords.append(f"year-{analysis.year}")
     keywords.extend(f"player-{normalize_player_slug(player)}" for player in analysis.players)
     keywords.extend(surface.value for surface in analysis.court_surface)
     keywords.extend(setting.value for setting in analysis.setting)
@@ -484,6 +511,10 @@ def rebuild_keywords_from_record(rec: dict) -> List[str]:
         keywords.append("cinematic")
     if rec.get("hero_shot", metadata.get("hero_shot")) is True:
         keywords.append("hero-shot")
+
+    year = year_for_record(rec)
+    if year is not None:
+        keywords.append(f"year-{year}")
 
     players = rec.get("players", metadata.get("players", []))
     if isinstance(players, list):
@@ -526,6 +557,7 @@ def export_metadata(catalog: dict, csv_path: Path) -> None:
         clip_name = entry.get("clip_name")
         if not isinstance(clip_name, str) or not clip_name:
             raise ValueError(f"Catalog entry {entry.get('clip_id', '<unknown>')} is missing clip_name.")
+        year = year_for_record(entry)
         record_keywords = entry.get("keywords")
         keywords = (
             ", ".join(keyword for keyword in record_keywords if isinstance(keyword, str))
@@ -542,6 +574,7 @@ def export_metadata(catalog: dict, csv_path: Path) -> None:
                     if is_valid_duration(entry.get("duration_sec"))
                     else ""
                 ),
+                "Year": year if year is not None else "",
             }
         )
     with csv_path.open("w", encoding="utf-8", newline="") as file:
@@ -628,6 +661,7 @@ def process_library(library_dir: Path, model: str, pause: float, max_retries: in
             "sha256": file_hash,
             "relative_path": relative_path,
             "grand_slam": metadata.grand_slam.value if metadata.grand_slam else None,
+            "year": metadata.year,
             "keywords": [],
             "metadata": metadata.model_dump(mode="json"),
         }
@@ -663,6 +697,7 @@ def main() -> None:
                         normalize_player_slug(player) if isinstance(player, str) else player
                         for player in metadata["players"]
                     ]
+                rec["year"] = year_for_record(rec)
                 if isinstance(rec.get("players"), list):
                     rec["players"] = [
                         normalize_player_slug(player) if isinstance(player, str) else player
