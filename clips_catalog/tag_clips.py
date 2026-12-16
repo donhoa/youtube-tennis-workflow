@@ -21,7 +21,33 @@ MODEL = "gemini-3.5-flash-lite"
 CSV_HEADERS = ["Clip Name", "Keywords", "Description"]
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 CLIP_ID_PATTERN = re.compile(r"^TEN-(\d{6})$")
-PLAYER_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+PLAYER_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:[ -][a-z0-9]+)*$")
+PLAYER_ALIASES = {
+    "sinner": "jannik-sinner",
+    "alcaraz": "carlos-alcaraz",
+    "djokovic": "novak-djokovic",
+    "zverev": "alexander-zverev",
+    "nadal": "rafael-nadal",
+    "federer": "roger-federer",
+    "fritz": "taylor-fritz",
+    "mensik": "jakub-mensik",
+    "medvedev": "daniil-medvedev",
+    "rublev": "andrey-rublev",
+    "tsitsipas": "stefanos-tsitsipas",
+    "ruud": "casper-ruud",
+    "draper": "jack-draper",
+    "shelton": "ben-shelton",
+    "tiafoe": "frances-tiafoe",
+    "de-minaur": "alex-de-minaur",
+    "deminaur": "alex-de-minaur",
+    "musetti": "lorenzo-musetti",
+    "rune": "holger-rune",
+    "fonseca": "joao-fonseca",
+    "swiatek": "iga-swiatek",
+    "sabalenka": "aryna-sabalenka",
+    "gauff": "coco-gauff",
+    "rybakina": "elena-rybakina",
+}
 
 
 class Pacing(str, Enum):
@@ -101,7 +127,9 @@ class GeminiClipAnalysis(BaseModel):
         description="Specific Grand Slam tournament (Australian Open, French Open / Roland Garros, Wimbledon, or US Open) if clearly identifiable from court branding, backdrops, towels, or scorebugs; otherwise null.",
     )
     framing: list[Framing]
-    players: list[str] = Field(description="Lowercase player last names or slugs.")
+    players: list[str] = Field(
+        description="Full lowercase player names, for example 'jannik sinner' or 'carlos alcaraz'."
+    )
     court_surface: list[CourtSurface]
     setting: list[Setting]
     actions: list[Action]
@@ -119,10 +147,10 @@ class GeminiClipAnalysis(BaseModel):
 
     @field_validator("players")
     @classmethod
-    def player_names_are_slugs(cls, players: list[str]) -> list[str]:
+    def player_names_are_lowercase(cls, players: list[str]) -> list[str]:
         for player in players:
-            if not PLAYER_SLUG_PATTERN.fullmatch(player):
-                raise ValueError("players must be lowercase names/slugs using letters, digits, and hyphens")
+            if not PLAYER_NAME_PATTERN.fullmatch(player):
+                raise ValueError("players must be lowercase names using letters, digits, spaces, and hyphens")
         return players
 
     @model_validator(mode="after")
@@ -136,6 +164,11 @@ class GeminiClipAnalysis(BaseModel):
 
 
 ClipMetadata = GeminiClipAnalysis
+
+
+def normalize_player_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return PLAYER_ALIASES.get(slug, slug)
 
 
 def gemini_response_schema() -> dict:
@@ -158,7 +191,8 @@ def gemini_response_schema() -> dict:
 TAGGING_PROMPT = """Analyze this tennis video using only visible content. Do not infer audio, rights,
 watermarks, resolution, or other technical video properties.
 
-Return metadata matching the supplied schema exactly. Use lowercase player last names or slugs.
+Return metadata matching the supplied schema exactly. In players, use full lowercase player names,
+for example "jannik sinner", "carlos alcaraz", and "novak djokovic".
 In the one- or two-sentence description, explicitly name every player identified in players.
 Use generic phrasing only when players is empty; do not omit an identified player's name.
 When the tournament is clearly identifiable from visual cues such as court branding, backdrops,
@@ -355,7 +389,7 @@ def build_keywords(analysis: GeminiClipAnalysis) -> List[str]:
         keywords.append("cinematic")
     if analysis.hero_shot:
         keywords.append("hero-shot")
-    keywords.extend(f"player-{player}" for player in analysis.players)
+    keywords.extend(f"player-{normalize_player_slug(player)}" for player in analysis.players)
     keywords.extend(surface.value for surface in analysis.court_surface)
     keywords.extend(setting.value for setting in analysis.setting)
     if analysis.grand_slam is not None:
@@ -387,7 +421,11 @@ def rebuild_keywords_from_record(rec: dict) -> List[str]:
 
     players = rec.get("players", metadata.get("players", []))
     if isinstance(players, list):
-        keywords.extend(f"player-{player}" for player in players if isinstance(player, str))
+        keywords.extend(
+            f"player-{normalize_player_slug(player)}"
+            for player in players
+            if isinstance(player, str)
+        )
 
     for key in ("court_surface", "setting"):
         values = rec.get(key, metadata.get(key, []))
@@ -500,6 +538,9 @@ def process_library(library_dir: Path, model: str, pause: float, max_retries: in
         file_hash = sha256_file(clip_path)
 
         metadata = analyze_clip(client, clip_path, model, max_retries)
+        metadata = metadata.model_copy(
+            update={"players": [normalize_player_slug(player) for player in metadata.players]}
+        )
         clip_id = next_clip_id(catalog["clips"])
         clip_name = f"{clip_id}_{clip_path.name}"
         player_folder = metadata.players[0] if metadata.players else "_unassigned"
@@ -544,6 +585,17 @@ def main() -> None:
         for rec in catalog["clips"]:
             if not isinstance(rec, dict):
                 raise ValueError("Every catalog entry must be a JSON object.")
+            metadata = rec.get("metadata")
+            if isinstance(metadata, dict) and isinstance(metadata.get("players"), list):
+                metadata["players"] = [
+                    normalize_player_slug(player) if isinstance(player, str) else player
+                    for player in metadata["players"]
+                ]
+            if isinstance(rec.get("players"), list):
+                rec["players"] = [
+                    normalize_player_slug(player) if isinstance(player, str) else player
+                    for player in rec["players"]
+                ]
             rec["keywords"] = rebuild_keywords_from_record(rec)
         atomic_write_json(catalog_path, catalog)
         export_metadata(catalog, library_dir / "metadata.csv")

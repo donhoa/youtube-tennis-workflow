@@ -15,7 +15,9 @@ from clips_catalog.tag_clips import (
     build_keywords,
     gemini_response_schema,
     main,
+    normalize_player_slug,
     parse_args,
+    process_library,
     rebuild_keywords_from_record,
 )
 
@@ -80,6 +82,8 @@ class GeminiResponseSchemaTests(unittest.TestCase):
     def test_description_prompt_and_schema_require_names_for_identified_players(self):
         instruction = "explicitly name every player identified in players"
         self.assertIn(instruction, TAGGING_PROMPT)
+        self.assertIn("full lowercase player names", TAGGING_PROMPT)
+        self.assertIn("jannik sinner", TAGGING_PROMPT)
         self.assertIn("generic phrasing only when players is empty", TAGGING_PROMPT)
 
         schema_description = (
@@ -95,7 +99,7 @@ class GeminiResponseSchemaTests(unittest.TestCase):
             "cinematic": False,
             "hero_shot": False,
             "framing": ["wide-shot"],
-            "players": ["sinner", "alcaraz"],
+            "players": ["jannik sinner", "carlos alcaraz"],
             "court_surface": ["court-clay"],
             "setting": ["on-court"],
             "actions": ["shot-forehand"],
@@ -106,6 +110,76 @@ class GeminiResponseSchemaTests(unittest.TestCase):
         analysis = GeminiClipAnalysis.model_validate_json(json.dumps(payload))
         self.assertIn("Jannik Sinner", analysis.description)
         self.assertIn("Carlos Alcaraz", analysis.description)
+
+
+class PlayerSlugTests(unittest.TestCase):
+    def test_normalizes_full_names_and_alias_variants(self):
+        cases = {
+            "Jannik Sinner": "jannik-sinner",
+            " Carlos   Alcaraz ": "carlos-alcaraz",
+            "novak djokovic": "novak-djokovic",
+            "De Minaur": "alex-de-minaur",
+            "deminaur": "alex-de-minaur",
+            "unknown player": "unknown-player",
+        }
+        for name, slug in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(slug, normalize_player_slug(name))
+
+    def test_live_analysis_accepts_full_lowercase_names_and_builds_canonical_keywords(self):
+        metadata = GeminiClipAnalysis.model_validate_json(
+            json.dumps({
+                "is_quick_cuts": False,
+                "pacing": "medium-pace",
+                "format": "single-shot",
+                "cinematic": False,
+                "hero_shot": False,
+                "framing": [],
+                "players": ["jannik sinner", "carlos alcaraz"],
+                "court_surface": [],
+                "setting": [],
+                "actions": [],
+                "description": "Jannik Sinner hits a forehand as Carlos Alcaraz watches.",
+                "confidence": "high",
+                "needs_review": False,
+            })
+        )
+        self.assertIn("player-jannik-sinner", build_keywords(metadata))
+        self.assertIn("player-carlos-alcaraz", build_keywords(metadata))
+
+    def test_live_processing_routes_by_normalized_player_slug(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            library = Path(temp_dir)
+            source_dir = library / "01_Unprocessed"
+            source_dir.mkdir()
+            (source_dir / "sample.mp4").write_bytes(b"test clip")
+            metadata = GeminiClipAnalysis.model_validate_json(
+                json.dumps({
+                    "is_quick_cuts": False,
+                    "pacing": "medium-pace",
+                    "format": "single-shot",
+                    "cinematic": False,
+                    "hero_shot": False,
+                    "framing": [],
+                    "players": ["sinner"],
+                    "court_surface": [],
+                    "setting": [],
+                    "actions": [],
+                    "description": "Jannik Sinner prepares to serve.",
+                    "confidence": "high",
+                    "needs_review": False,
+                })
+            )
+            with patch("clips_catalog.tag_clips.create_client"), patch(
+                "clips_catalog.tag_clips.analyze_clip", return_value=metadata
+            ):
+                process_library(library, "test-model", pause=0, max_retries=0)
+
+            catalog = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
+            record = catalog["clips"][0]
+            self.assertEqual(["jannik-sinner"], record["metadata"]["players"])
+            self.assertEqual("02_Cataloged/jannik-sinner/TEN-000001_sample.mp4", record["relative_path"])
+            self.assertIn("player-jannik-sinner", record["keywords"])
 
 
 class GrandSlamAndKeywordTests(unittest.TestCase):
@@ -167,7 +241,7 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
     def test_sync_only_rebuilds_catalog_and_metadata_csv(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             library = Path(temp_dir)
-            metadata = self.valid_payload()
+            metadata = self.valid_payload(players=["alcaraz", "sinner"])
             catalog = {
                 "version": 1,
                 "clips": [{
@@ -175,6 +249,7 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
                     "clip_name": "TEN-000001_sample.mp4",
                     "description": "Preserve me",
                     "grand_slam": "slam-wimbledon",
+                    "players": ["alcaraz", "sinner"],
                     "metadata": metadata,
                 }],
             }
@@ -192,7 +267,12 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
             updated = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
             record = updated["clips"][0]
             self.assertEqual("Preserve me", record["description"])
+            self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["players"])
+            self.assertEqual(["carlos-alcaraz", "jannik-sinner"], record["metadata"]["players"])
             self.assertIn("slam-wimbledon", record["keywords"])
+            self.assertIn("player-carlos-alcaraz", record["keywords"])
+            self.assertIn("player-jannik-sinner", record["keywords"])
+            self.assertNotIn("player-alcaraz", record["keywords"])
             self.assertIn("cinematic", record["keywords"])
 
             with (library / "metadata.csv").open(

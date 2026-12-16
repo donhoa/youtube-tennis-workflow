@@ -10,7 +10,7 @@ Choose a library directory outside the repository so media and generated output 
 tennis-library/
 ├── 01_Unprocessed/       # Add raw video files here
 ├── 02_Cataloged/         # Processed files, grouped by the first player slug
-│   ├── alcaraz/
+│   ├── carlos-alcaraz/
 │   └── _unassigned/
 ├── catalog.json          # Catalog and processing checkpoint
 └── metadata.csv          # Resolve import generated from catalog.json
@@ -43,6 +43,10 @@ During `--sync-only`, the script rebuilds each record's `keywords` list from str
 catalog atomically before regenerating `metadata.csv`. Legacy records without `grand_slam` remain valid and
 produce no Grand Slam tag. Generated descriptions must name every identified player; generic phrasing is used
 only when no players are identified.
+Player folders and player keywords use canonical full-name slugs, such as `jannik-sinner` and `carlos-alcaraz`
+(`player-jannik-sinner` and `player-carlos-alcaraz` in keywords). During `--sync-only`, legacy last-name player
+names in catalog records are normalized to these canonical names and their keywords are rebuilt; existing files
+are not moved between folders.
 
 ## DaVinci Resolve
 
@@ -50,7 +54,7 @@ Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import
 
 Smart Bin keyword conventions are intentionally distinct:
 
-- Players: `player-<slug>` (for example, `player-alcaraz`)
+- Players: `player-<full-name-slug>` (for example, `player-jannik-sinner`, `player-carlos-alcaraz`)
 - Court surfaces/locations: `court-clay`, `court-grass`, `court-hard`, `court-indoor`, or `court-outdoor`
 - Shot actions: `shot-forehand`, `shot-backhand`, `shot-serve`, `shot-return`, `shot-drop-shot`, or `shot-volley`
 
