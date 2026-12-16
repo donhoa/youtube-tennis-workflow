@@ -48,9 +48,22 @@ Player folders and player keywords use canonical full-name slugs, such as `janni
 names in catalog records are normalized to these canonical names and their keywords are rebuilt; existing files
 are not moved between folders.
 
+To populate clip durations separately, install `ffprobe` and run:
+
+```bash
+python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --populate-durations
+```
+
+The duration post-pass reads catalog records, resolves each `relative_path` from the library directory, and stores
+the media duration rounded to hundredths of a second as `duration_sec`. Existing numeric values are left unchanged;
+add `--force-durations` to recompute them. Missing `ffprobe`, unreadable files, and invalid media leave a blank
+duration in the CSV without stopping the pass. The catalog is atomically checkpointed only when durations change.
+Duration collection is opt-in and does not run during ordinary tagging or `--sync-only`; the two modes can be
+combined explicitly. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`, and `Duration (s)`.
+
 ## DaVinci Resolve
 
-Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. The CSV uses the exact headers `Clip Name`, `Keywords`, and `Description`; keywords are comma-separated in the CSV cell.
+Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. Keywords are comma-separated in the CSV cell.
 
 Smart Bin keyword conventions are intentionally distinct:
 

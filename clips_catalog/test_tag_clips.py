@@ -1,5 +1,6 @@
 import json
 import csv
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,10 +14,12 @@ from clips_catalog.tag_clips import (
     GrandSlam,
     TAGGING_PROMPT,
     build_keywords,
+    get_clip_duration_sec,
     gemini_response_schema,
     main,
     normalize_player_slug,
     parse_args,
+    populate_clip_durations,
     process_library,
     rebuild_keywords_from_record,
 )
@@ -32,6 +35,176 @@ class ModelDefaultTests(unittest.TestCase):
             ["tag_clips.py", "--library-dir", "/tmp/library", "--model", "custom-model"],
         ):
             self.assertEqual("custom-model", parse_args().model)
+
+    def test_duration_options_are_available_and_force_requires_population(self):
+        with patch(
+            "sys.argv",
+            ["tag_clips.py", "--library-dir", "/tmp/library", "--duration-post-pass"],
+        ):
+            self.assertTrue(parse_args().populate_durations)
+
+        with patch(
+            "sys.argv",
+            ["tag_clips.py", "--library-dir", "/tmp/library", "--force-durations"],
+        ):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
+
+class DurationPostPassTests(unittest.TestCase):
+    def valid_metadata(self):
+        return {
+            "is_quick_cuts": False,
+            "pacing": "medium-pace",
+            "format": "single-shot",
+            "cinematic": False,
+            "hero_shot": False,
+            "framing": [],
+            "players": [],
+            "court_surface": [],
+            "setting": [],
+            "actions": [],
+            "description": "A tennis player prepares to serve.",
+            "confidence": "high",
+            "needs_review": False,
+        }
+
+    def test_get_clip_duration_rounds_ffprobe_output(self):
+        result = subprocess.CompletedProcess(args=[], returncode=0, stdout="12.345\n", stderr="")
+        with patch("clips_catalog.tag_clips.subprocess.run", return_value=result) as run:
+            self.assertEqual(12.35, get_clip_duration_sec(Path("clip.mp4")))
+        run.assert_called_once_with(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                "clip.mp4",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def test_get_clip_duration_returns_none_for_unavailable_or_corrupt_media(self):
+        failures = [
+            FileNotFoundError("ffprobe not found"),
+            subprocess.CalledProcessError(1, ["ffprobe"]),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="not-a-duration", stderr=""),
+        ]
+        for failure in failures:
+            with self.subTest(failure=failure):
+                patch_options = (
+                    {"return_value": failure}
+                    if isinstance(failure, subprocess.CompletedProcess)
+                    else {"side_effect": failure}
+                )
+                with patch("clips_catalog.tag_clips.subprocess.run", **patch_options):
+                    self.assertIsNone(get_clip_duration_sec(Path("clip.mp4")))
+
+    def test_post_pass_skips_existing_duration_unless_forced(self):
+        library = Path("/library")
+        catalog = {
+            "clips": [
+                {"relative_path": "clip.mp4", "duration_sec": 4.25},
+                {"relative_path": "missing.mp4"},
+            ]
+        }
+        with patch(
+            "clips_catalog.tag_clips.get_clip_duration_sec",
+            return_value=8.5,
+        ) as get_duration:
+            self.assertTrue(populate_clip_durations(catalog, library))
+        get_duration.assert_called_once_with(library / "missing.mp4")
+        self.assertEqual(4.25, catalog["clips"][0]["duration_sec"])
+        self.assertEqual(8.5, catalog["clips"][1]["duration_sec"])
+
+        with patch(
+            "clips_catalog.tag_clips.get_clip_duration_sec",
+            return_value=9.75,
+        ) as get_duration:
+            self.assertTrue(populate_clip_durations(catalog, library, force=True))
+        self.assertEqual(2, get_duration.call_count)
+        self.assertEqual(9.75, catalog["clips"][0]["duration_sec"])
+
+    def test_cli_populates_catalog_and_exports_duration_column_with_blank_failures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            library = Path(temp_dir)
+            catalog = {
+                "version": 1,
+                "clips": [
+                    {
+                        "clip_id": "TEN-000001",
+                        "clip_name": "one.mp4",
+                        "relative_path": "02_Cataloged/_unassigned/one.mp4",
+                        "metadata": self.valid_metadata(),
+                    },
+                    {
+                        "clip_id": "TEN-000002",
+                        "clip_name": "two.mp4",
+                        "relative_path": "02_Cataloged/_unassigned/two.mp4",
+                        "metadata": self.valid_metadata(),
+                    },
+                ],
+            }
+            (library / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            ffprobe_results = [
+                subprocess.CompletedProcess(args=[], returncode=0, stdout="10.126\n", stderr=""),
+                subprocess.CalledProcessError(1, ["ffprobe"]),
+            ]
+
+            with patch(
+                "sys.argv",
+                ["tag_clips.py", "--library-dir", str(library), "--populate-durations"],
+            ), patch(
+                "clips_catalog.tag_clips.subprocess.run",
+                side_effect=ffprobe_results,
+            ) as run:
+                main()
+
+            self.assertEqual(
+                (library / "02_Cataloged/_unassigned/one.mp4").resolve(),
+                Path(run.call_args_list[0].args[0][-1]),
+            )
+            updated = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(10.13, updated["clips"][0]["duration_sec"])
+            self.assertIsNone(updated["clips"][1]["duration_sec"])
+            with (library / "metadata.csv").open(encoding="utf-8", newline="") as csv_file:
+                reader = csv.DictReader(csv_file)
+                self.assertEqual(
+                    ["Clip Name", "Keywords", "Description", "Duration (s)"],
+                    reader.fieldnames,
+                )
+                rows = list(reader)
+            self.assertEqual("10.13", rows[0]["Duration (s)"])
+            self.assertEqual("", rows[1]["Duration (s)"])
+
+    def test_post_pass_does_not_rewrite_catalog_when_nothing_changes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            library = Path(temp_dir)
+            catalog = {
+                "version": 1,
+                "clips": [{
+                    "clip_id": "TEN-000001",
+                    "clip_name": "one.mp4",
+                    "relative_path": "one.mp4",
+                    "duration_sec": 4.0,
+                    "metadata": self.valid_metadata(),
+                }],
+            }
+            (library / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            with patch(
+                "sys.argv",
+                ["tag_clips.py", "--library-dir", str(library), "--populate-durations"],
+            ), patch("clips_catalog.tag_clips.get_clip_duration_sec") as get_duration, patch(
+                "clips_catalog.tag_clips.atomic_write_json"
+            ) as write_catalog:
+                main()
+            get_duration.assert_not_called()
+            write_catalog.assert_not_called()
 
 
 class GeminiResponseSchemaTests(unittest.TestCase):

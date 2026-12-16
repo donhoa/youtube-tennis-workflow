@@ -5,10 +5,12 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import shutil
+import subprocess
 import time
 from enum import Enum
 from pathlib import Path
@@ -18,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 MODEL = "gemini-3.5-flash-lite"
-CSV_HEADERS = ["Clip Name", "Keywords", "Description"]
+CSV_HEADERS = ["Clip Name", "Keywords", "Description", "Duration (s)"]
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 CLIP_ID_PATTERN = re.compile(r"^TEN-(\d{6})$")
 PLAYER_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:[ -][a-z0-9]+)*$")
@@ -228,12 +230,76 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip Gemini and regenerate metadata.csv from catalog.json.",
     )
+    parser.add_argument(
+        "--populate-durations",
+        "--duration-post-pass",
+        action="store_true",
+        help="Populate missing duration_sec values in catalog.json using ffprobe, then export metadata.csv.",
+    )
+    parser.add_argument(
+        "--force-durations",
+        action="store_true",
+        help="Recompute existing duration_sec values (requires --populate-durations).",
+    )
     args = parser.parse_args()
     if args.pause < 0:
         parser.error("--pause must be zero or greater")
     if args.max_retries < 0:
         parser.error("--max-retries must be zero or greater")
+    if args.force_durations and not args.populate_durations:
+        parser.error("--force-durations requires --populate-durations")
     return args
+
+
+def get_clip_duration_sec(file_path: Path) -> Optional[float]:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(file_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        duration = float(result.stdout.strip())
+        if not math.isfinite(duration) or duration < 0:
+            return None
+        return round(duration, 2)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+
+
+def is_valid_duration(value) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def populate_clip_durations(catalog: dict, library_dir: Path, force: bool = False) -> bool:
+    changed = False
+    for rec in catalog["clips"]:
+        if not isinstance(rec, dict):
+            raise ValueError("Every catalog entry must be a JSON object.")
+        if not force and is_valid_duration(rec.get("duration_sec")):
+            continue
+        relative_path = rec.get("relative_path")
+        if not isinstance(relative_path, str) or not relative_path:
+            continue
+        duration = get_clip_duration_sec(library_dir / relative_path)
+        if rec.get("duration_sec") != duration or "duration_sec" not in rec:
+            rec["duration_sec"] = duration
+            changed = True
+    return changed
 
 
 def is_transient_error(error: Exception) -> bool:
@@ -471,6 +537,11 @@ def export_metadata(catalog: dict, csv_path: Path) -> None:
                 "Clip Name": clip_name,
                 "Keywords": keywords,
                 "Description": metadata.description,
+                "Duration (s)": (
+                    entry.get("duration_sec")
+                    if is_valid_duration(entry.get("duration_sec"))
+                    else ""
+                ),
             }
         )
     with csv_path.open("w", encoding="utf-8", newline="") as file:
@@ -577,27 +648,34 @@ def process_library(library_dir: Path, model: str, pause: float, max_retries: in
 def main() -> None:
     args = parse_args()
     library_dir = args.library_dir.expanduser().resolve()
-    if args.sync_only:
+    if args.sync_only or args.populate_durations:
         catalog_path = library_dir / "catalog.json"
         if not catalog_path.is_file():
             raise FileNotFoundError(f"Catalog not found: {catalog_path}")
         catalog = load_catalog(catalog_path)
-        for rec in catalog["clips"]:
-            if not isinstance(rec, dict):
-                raise ValueError("Every catalog entry must be a JSON object.")
-            metadata = rec.get("metadata")
-            if isinstance(metadata, dict) and isinstance(metadata.get("players"), list):
-                metadata["players"] = [
-                    normalize_player_slug(player) if isinstance(player, str) else player
-                    for player in metadata["players"]
-                ]
-            if isinstance(rec.get("players"), list):
-                rec["players"] = [
-                    normalize_player_slug(player) if isinstance(player, str) else player
-                    for player in rec["players"]
-                ]
-            rec["keywords"] = rebuild_keywords_from_record(rec)
-        atomic_write_json(catalog_path, catalog)
+        if args.sync_only:
+            for rec in catalog["clips"]:
+                if not isinstance(rec, dict):
+                    raise ValueError("Every catalog entry must be a JSON object.")
+                metadata = rec.get("metadata")
+                if isinstance(metadata, dict) and isinstance(metadata.get("players"), list):
+                    metadata["players"] = [
+                        normalize_player_slug(player) if isinstance(player, str) else player
+                        for player in metadata["players"]
+                    ]
+                if isinstance(rec.get("players"), list):
+                    rec["players"] = [
+                        normalize_player_slug(player) if isinstance(player, str) else player
+                        for player in rec["players"]
+                    ]
+                rec["keywords"] = rebuild_keywords_from_record(rec)
+        durations_changed = (
+            populate_clip_durations(catalog, library_dir, force=args.force_durations)
+            if args.populate_durations
+            else False
+        )
+        if args.sync_only or durations_changed:
+            atomic_write_json(catalog_path, catalog)
         export_metadata(catalog, library_dir / "metadata.csv")
         print(f"Metadata exported to {library_dir / 'metadata.csv'}.")
         return
