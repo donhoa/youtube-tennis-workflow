@@ -63,6 +63,26 @@ checkpointed when a duration changes. `metadata.csv` uses the headers `Clip Name
 
 Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. Keywords are comma-separated in the CSV cell.
 
+## Draft timeline matching
+
+`match_timeline.py` assigns script beats to local catalog media using matching player, tournament, year, action, framing, and description cues. WAVs are paired to script sections by leading numeric prefixes when possible, then by sorted order. A section/audio count mismatch is reported and stops output generation so content cannot be silently dropped. WAV durations are read locally with `ffprobe`; install FFmpeg before running.
+
+```bash
+python3 clips_catalog/match_timeline.py \
+  --catalog /path/to/tennis-library/catalog.json \
+  --script /path/to/script.md \
+  --audio-dir /path/to/voiceovers \
+  --output-fcpxml draft_timeline.fcpxml \
+  --output-shotlist shot_list.md \
+  --draft-json draft_matches.json \
+  --fps 30 \
+  --include-audio
+```
+
+Scripts may use Markdown headings with body text or blank-line-separated blocks. Use matching leading numbers in section headings and WAV filenames, such as `## 2 Finals` and `02_finals.wav`. The catalog's `relative_path` values resolve from the catalog file's directory; `file_path` is also accepted. Existing media paths are required. The matcher can reuse a clip when necessary to cover a longer beat, and records the selected paths, alternatives, scoring context, frame-aligned timing, and source trims in the JSON plan.
+
+Review is opt-in. The script does not call a model by itself: `--review` without a configured provider records a transparent `skipped` status and note. To enable review, set `TIMELINE_REVIEWER=package.module:function` to a Python callable accepting `(payload, model=...)`; `--reviewer-model` supplies its model identifier (or may itself be `module:function`). For each beat, the hook receives script text and duration, the chosen candidate, runner-ups, and prior selected file paths—not media bytes—and returns a mapping with optional `flags`, `notes`, and `swap_to`. Swaps are applied only when `swap_to` is one of that beat's supplied runner-ups. No network/model dependency is added by this script.
+
 Smart Bin keyword conventions are intentionally distinct:
 
 - Players: `player-<full-name-slug>` (for example, `player-jannik-sinner`, `player-carlos-alcaraz`)
