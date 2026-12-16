@@ -39,6 +39,9 @@ python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --sync-
 ```
 
 `--sync-only` skips Gemini and rebuilds `metadata.csv` from the catalog, making it safe to regenerate after manual catalog edits. Keep the JSON structure and strict metadata enums valid.
+During `--sync-only`, the script rebuilds each record's `keywords` list from structured metadata and writes the
+catalog atomically before regenerating `metadata.csv`. Legacy records without `grand_slam` remain valid and
+produce no Grand Slam tag.
 
 ## DaVinci Resolve
 
@@ -50,4 +53,7 @@ Smart Bin keyword conventions are intentionally distinct:
 - Court surfaces/locations: `court-clay`, `court-grass`, `court-hard`, `court-indoor`, or `court-outdoor`
 - Shot actions: `shot-forehand`, `shot-backhand`, `shot-serve`, `shot-return`, `shot-drop-shot`, or `shot-volley`
 
-Other action tags such as rally, celebration, or interview remain in `catalog.json` but are not emitted as Smart Bin keywords. All identified players are retained in the catalog and CSV keywords; the first player determines the destination folder.
+Other action tags such as rally, celebration, or interview are included in generated keywords. Grand Slam
+tournaments use `slam-australian-open`, `slam-french-open`, `slam-wimbledon`, or `slam-us-open` when clearly
+identified. All identified players are retained in the catalog and CSV keywords; the first player determines
+the destination folder.

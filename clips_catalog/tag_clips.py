@@ -12,6 +12,7 @@ import shutil
 import time
 from enum import Enum
 from pathlib import Path
+from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -80,7 +81,14 @@ class Confidence(str, Enum):
     LOW = "low"
 
 
-class ClipMetadata(BaseModel):
+class GrandSlam(str, Enum):
+    AUSTRALIAN_OPEN = "slam-australian-open"
+    FRENCH_OPEN = "slam-french-open"
+    WIMBLEDON = "slam-wimbledon"
+    US_OPEN = "slam-us-open"
+
+
+class GeminiClipAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     is_quick_cuts: bool = Field(description="Whether the clip uses quick cuts.")
@@ -88,6 +96,10 @@ class ClipMetadata(BaseModel):
     format: ClipFormat
     cinematic: bool
     hero_shot: bool
+    grand_slam: Optional[GrandSlam] = Field(
+        default=None,
+        description="Specific Grand Slam tournament (Australian Open, French Open / Roland Garros, Wimbledon, or US Open) if clearly identifiable from court branding, backdrops, towels, or scorebugs; otherwise null.",
+    )
     framing: list[Framing]
     players: list[str] = Field(description="Lowercase player last names or slugs.")
     court_surface: list[CourtSurface]
@@ -121,9 +133,12 @@ class ClipMetadata(BaseModel):
         return self
 
 
+ClipMetadata = GeminiClipAnalysis
+
+
 def gemini_response_schema() -> dict:
     """Strip Gemini's unsupported keyword while keeping Pydantic validation strict."""
-    schema = ClipMetadata.model_json_schema()
+    schema = GeminiClipAnalysis.model_json_schema()
 
     def remove_additional_properties(value):
         if isinstance(value, dict):
@@ -142,6 +157,9 @@ TAGGING_PROMPT = """Analyze this tennis video using only visible content. Do not
 watermarks, resolution, or other technical video properties.
 
 Return metadata matching the supplied schema exactly. Use lowercase player last names or slugs.
+When the tournament is clearly identifiable from visual cues such as court branding, backdrops,
+towels, or scorebugs, detect the specific Grand Slam: Australian Open, French Open / Roland Garros,
+Wimbledon, or US Open. Return grand_slam null when the tournament is uncertain or is not a Grand Slam.
 The description must be one or two concise visual sentences that help match a script to the clip.
 When the shot-return action applies, include the exact phrase "return of serve" in the description.
 Use empty lists when a list field has no confidently applicable values. Set needs_review true and
@@ -226,7 +244,7 @@ def create_client():
     return genai.Client()
 
 
-def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> ClipMetadata:
+def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> GeminiClipAnalysis:
     from google.genai import types
 
     uploaded_file = call_with_retry(
@@ -262,12 +280,12 @@ def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> ClipM
         )
         if getattr(response, "parsed", None) is not None:
             parsed = response.parsed
-            if isinstance(parsed, ClipMetadata):
+            if isinstance(parsed, GeminiClipAnalysis):
                 return parsed
-            return ClipMetadata.model_validate_json(json.dumps(parsed))
+            return GeminiClipAnalysis.model_validate_json(json.dumps(parsed))
         if not getattr(response, "text", None):
             raise RuntimeError(f"Gemini returned no structured response for {clip_path.name}.")
-        return ClipMetadata.model_validate_json(response.text)
+        return GeminiClipAnalysis.model_validate_json(response.text)
     finally:
         try:
             call_with_retry(
@@ -305,21 +323,90 @@ def atomic_write_json(path: Path, data: dict) -> None:
         raise
 
 
-def metadata_for(entry: dict) -> ClipMetadata:
+def metadata_for(entry: dict) -> GeminiClipAnalysis:
     metadata = entry.get("metadata")
     if not isinstance(metadata, dict):
         raise ValueError(f"Catalog entry {entry.get('clip_id', '<unknown>')} has no metadata object.")
     try:
-        return ClipMetadata.model_validate_json(json.dumps(metadata))
+        return GeminiClipAnalysis.model_validate_json(json.dumps(metadata))
     except Exception as error:
         raise ValueError(f"Invalid metadata for {entry.get('clip_id', '<unknown>')}: {error}") from error
 
 
-def keywords_for(metadata: ClipMetadata) -> str:
-    keywords = [f"player-{player}" for player in metadata.players]
-    keywords.extend(surface.value for surface in metadata.court_surface)
-    keywords.extend(action.value for action in metadata.actions if action.value.startswith("shot-"))
-    return ", ".join(dict.fromkeys(keywords))
+def enum_value(value) -> Optional[str]:
+    if value is None:
+        return None
+    return getattr(value, "value", value if isinstance(value, str) else None)
+
+
+def build_keywords(analysis: GeminiClipAnalysis) -> List[str]:
+    if isinstance(analysis, dict):
+        analysis = GeminiClipAnalysis.model_validate_json(json.dumps(analysis))
+    keywords: list[str] = []
+    if analysis.is_quick_cuts:
+        keywords.append("quick-cuts")
+    keywords.append(analysis.pacing.value)
+    keywords.append(analysis.format.value)
+    if analysis.cinematic:
+        keywords.append("cinematic")
+    if analysis.hero_shot:
+        keywords.append("hero-shot")
+    keywords.extend(f"player-{player}" for player in analysis.players)
+    keywords.extend(surface.value for surface in analysis.court_surface)
+    keywords.extend(setting.value for setting in analysis.setting)
+    if analysis.grand_slam is not None:
+        keywords.append(analysis.grand_slam.value)
+    keywords.extend(framing.value for framing in analysis.framing)
+    keywords.extend(action.value for action in analysis.actions)
+    return list(dict.fromkeys(keywords))
+
+
+def rebuild_keywords_from_record(rec: dict) -> List[str]:
+    metadata = rec.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    keywords: list[str] = []
+    if rec.get("is_quick_cuts", metadata.get("is_quick_cuts")) is True:
+        keywords.append("quick-cuts")
+
+    for key in ("pacing", "format"):
+        value = rec.get(key, metadata.get(key))
+        value = enum_value(value)
+        if value:
+            keywords.append(value)
+
+    if rec.get("cinematic", metadata.get("cinematic")) is True:
+        keywords.append("cinematic")
+    if rec.get("hero_shot", metadata.get("hero_shot")) is True:
+        keywords.append("hero-shot")
+
+    players = rec.get("players", metadata.get("players", []))
+    if isinstance(players, list):
+        keywords.extend(f"player-{player}" for player in players if isinstance(player, str))
+
+    for key in ("court_surface", "setting"):
+        values = rec.get(key, metadata.get(key, []))
+        if isinstance(values, list):
+            keywords.extend(value for item in values if (value := enum_value(item)))
+
+    grand_slam = rec.get("grand_slam")
+    if grand_slam is None:
+        grand_slam = metadata.get("grand_slam")
+    grand_slam_value = enum_value(grand_slam)
+    if grand_slam_value:
+        keywords.append(grand_slam_value)
+
+    for key in ("framing", "actions"):
+        values = rec.get(key, metadata.get(key, []))
+        if isinstance(values, list):
+            keywords.extend(value for item in values if (value := enum_value(item)))
+
+    return list(dict.fromkeys(keywords))
+
+
+def keywords_for(metadata: GeminiClipAnalysis) -> str:
+    return ", ".join(build_keywords(metadata))
 
 
 def export_metadata(catalog: dict, csv_path: Path) -> None:
@@ -331,10 +418,16 @@ def export_metadata(catalog: dict, csv_path: Path) -> None:
         clip_name = entry.get("clip_name")
         if not isinstance(clip_name, str) or not clip_name:
             raise ValueError(f"Catalog entry {entry.get('clip_id', '<unknown>')} is missing clip_name.")
+        record_keywords = entry.get("keywords")
+        keywords = (
+            ", ".join(keyword for keyword in record_keywords if isinstance(keyword, str))
+            if isinstance(record_keywords, list)
+            else ", ".join(rebuild_keywords_from_record(entry))
+        )
         rows.append(
             {
                 "Clip Name": clip_name,
-                "Keywords": keywords_for(metadata),
+                "Keywords": keywords,
                 "Description": metadata.description,
             }
         )
@@ -412,16 +505,18 @@ def process_library(library_dir: Path, model: str, pause: float, max_retries: in
 
         copy_without_overwrite(clip_path, destination)
         relative_path = destination.relative_to(library_dir).as_posix()
-        catalog["clips"].append(
-            {
-                "clip_id": clip_id,
-                "original_name": clip_path.name,
-                "clip_name": clip_name,
-                "sha256": file_hash,
-                "relative_path": relative_path,
-                "metadata": metadata.model_dump(mode="json"),
-            }
-        )
+        record = {
+            "clip_id": clip_id,
+            "original_name": clip_path.name,
+            "clip_name": clip_name,
+            "sha256": file_hash,
+            "relative_path": relative_path,
+            "grand_slam": metadata.grand_slam.value if metadata.grand_slam else None,
+            "keywords": [],
+            "metadata": metadata.model_dump(mode="json"),
+        }
+        record["keywords"] = rebuild_keywords_from_record(record)
+        catalog["clips"].append(record)
         try:
             atomic_write_json(catalog_path, catalog)
         except Exception:
@@ -441,7 +536,13 @@ def main() -> None:
         catalog_path = library_dir / "catalog.json"
         if not catalog_path.is_file():
             raise FileNotFoundError(f"Catalog not found: {catalog_path}")
-        export_metadata(load_catalog(catalog_path), library_dir / "metadata.csv")
+        catalog = load_catalog(catalog_path)
+        for rec in catalog["clips"]:
+            if not isinstance(rec, dict):
+                raise ValueError("Every catalog entry must be a JSON object.")
+            rec["keywords"] = rebuild_keywords_from_record(rec)
+        atomic_write_json(catalog_path, catalog)
+        export_metadata(catalog, library_dir / "metadata.csv")
         print(f"Metadata exported to {library_dir / 'metadata.csv'}.")
         return
     process_library(library_dir, args.model, args.pause, args.max_retries)
