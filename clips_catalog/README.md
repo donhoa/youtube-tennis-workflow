@@ -41,7 +41,8 @@ python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --sync-
 `--sync-only` skips Gemini and rebuilds `metadata.csv` from the catalog, making it safe to regenerate after manual catalog edits. Keep the JSON structure and strict metadata enums valid.
 During `--sync-only`, the script rebuilds each record's `keywords` list from structured metadata and writes the
 catalog atomically before regenerating `metadata.csv`. Legacy records without `grand_slam` remain valid and
-produce no Grand Slam tag.
+produce no Grand Slam tag. Generated descriptions must name every identified player; generic phrasing is used
+only when no players are identified.
 
 ## DaVinci Resolve
 

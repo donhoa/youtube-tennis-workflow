@@ -81,6 +81,20 @@ python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
     --model gemini-2.5-flash
 ```
 
+### Standalone DaVinci Resolve Catalog
+
+The separate cataloger exports structured metadata and keywords for DaVinci Resolve:
+
+```bash
+# Catalog clips from 01_Unprocessed/ in the library directory.
+python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
+
+# After editing catalog.json, rebuild keywords and metadata.csv without Gemini.
+python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --sync-only
+```
+
+It defaults to `gemini-3.5-flash-lite`, records a specific Grand Slam when visually identifiable, and requires descriptions to name every identified player. `--sync-only` atomically rebuilds catalog keywords and `metadata.csv`. See [the cataloger guide](clips_catalog/README.md) for setup, library layout, and keyword conventions.
+
 ### 2. Search Clips
 ```bash
 python clip_search_gemini.py --folder /path/to/clips/RolandGarros2024 \
