@@ -30,7 +30,7 @@ export GEMINI_API_KEY="your-api-key"
 python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
 ```
 
-The default model is `gemini-2.5-flash`; override it with `--model`. The default pause between clips is 1.5 seconds (`--pause`), and transient 429/RESOURCE_EXHAUSTED, 5xx, and timeout errors are retried up to six times (`--max-retries`) with capped exponential backoff and jitter. Each successful clip is checkpointed to `catalog.json`. Gemini temporary uploads are deleted after each clip.
+The default model is `gemini-3.5-flash-lite`; use `--model` only when you want to select a different model. The default pause between clips is 1.5 seconds (`--pause`), and transient 429/RESOURCE_EXHAUSTED, 5xx, and timeout errors are retried up to six times (`--max-retries`) with capped exponential backoff and jitter. Each successful clip is checkpointed to `catalog.json`. Gemini temporary uploads are deleted after each clip.
 
 For a first run, put about 50 representative clips in `01_Unprocessed/` as a pilot. Inspect the resulting tags and edit `catalog.json` if needed. Then run:
 

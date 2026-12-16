@@ -1,9 +1,22 @@
 import json
 import unittest
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from clips_catalog.tag_clips import ClipMetadata, gemini_response_schema
+from clips_catalog.tag_clips import ClipMetadata, gemini_response_schema, parse_args
+
+
+class ModelDefaultTests(unittest.TestCase):
+    def test_cli_defaults_to_gemini_3_5_flash_lite_and_allows_override(self):
+        with patch("sys.argv", ["tag_clips.py", "--library-dir", "/tmp/library"]):
+            self.assertEqual("gemini-3.5-flash-lite", parse_args().model)
+
+        with patch(
+            "sys.argv",
+            ["tag_clips.py", "--library-dir", "/tmp/library", "--model", "custom-model"],
+        ):
+            self.assertEqual("custom-model", parse_args().model)
 
 
 class GeminiResponseSchemaTests(unittest.TestCase):
