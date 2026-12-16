@@ -20,14 +20,14 @@ The script creates the two folders and an initial catalog as needed. Supported i
 
 ## Setup and run
 
-Use Python 3.10 or later, install this pipeline's dependencies, and set a Gemini API key:
+Use Python 3.10-3.12 (Python 3.9 is unsupported), install this pipeline's dependencies, and set a Gemini API key. If an existing `.venv` was made with Python 3.9, create a fresh environment with a supported interpreter:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r clips_catalog/requirements.txt
+python3.10 -m venv .venv310
+source .venv310/bin/activate
+python -m pip install -r clips_catalog/requirements.txt
 export GEMINI_API_KEY="your-api-key"
-python3 clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
+python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
 ```
 
 The default model is `gemini-2.5-flash`; override it with `--model`. The default pause between clips is 1.5 seconds (`--pause`), and transient 429/RESOURCE_EXHAUSTED, 5xx, and timeout errors are retried up to six times (`--max-retries`) with capped exponential backoff and jitter. Each successful clip is checkpointed to `catalog.json`. Gemini temporary uploads are deleted after each clip.

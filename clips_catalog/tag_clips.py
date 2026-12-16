@@ -121,6 +121,23 @@ class ClipMetadata(BaseModel):
         return self
 
 
+def gemini_response_schema() -> dict:
+    """Strip Gemini's unsupported keyword while keeping Pydantic validation strict."""
+    schema = ClipMetadata.model_json_schema()
+
+    def remove_additional_properties(value):
+        if isinstance(value, dict):
+            value.pop("additionalProperties", None)
+            for child in value.values():
+                remove_additional_properties(child)
+        elif isinstance(value, list):
+            for child in value:
+                remove_additional_properties(child)
+
+    remove_additional_properties(schema)
+    return schema
+
+
 TAGGING_PROMPT = """Analyze this tennis video using only visible content. Do not infer audio, rights,
 watermarks, resolution, or other technical video properties.
 
@@ -237,7 +254,7 @@ def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> ClipM
                 contents=[uploaded_file, TAGGING_PROMPT],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=ClipMetadata,
+                    response_schema=gemini_response_schema(),
                     temperature=0.1,
                 ),
             ),

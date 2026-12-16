@@ -38,7 +38,7 @@ This pipeline eliminates the manual bottleneck of searching through hours of mat
 
 2. **Create and activate a virtual environment:**
    ```bash
-   python3 -m venv venv
+   python3.10 -m venv venv
    source venv/bin/activate
    ```
 
