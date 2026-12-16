@@ -109,7 +109,9 @@ class GeminiClipAnalysis(BaseModel):
         min_length=1,
         description=(
             "One or two sentences describing only visible content, for matching "
-            "scripts to clips. Say 'return of serve' when shot-return applies."
+            "scripts to clips. Explicitly name every player identified in players; "
+            "use generic phrasing only when players is empty. Say 'return of serve' "
+            "when shot-return applies."
         ),
     )
     confidence: Confidence
@@ -157,6 +159,8 @@ TAGGING_PROMPT = """Analyze this tennis video using only visible content. Do not
 watermarks, resolution, or other technical video properties.
 
 Return metadata matching the supplied schema exactly. Use lowercase player last names or slugs.
+In the one- or two-sentence description, explicitly name every player identified in players.
+Use generic phrasing only when players is empty; do not omit an identified player's name.
 When the tournament is clearly identifiable from visual cues such as court branding, backdrops,
 towels, or scorebugs, detect the specific Grand Slam: Australian Open, French Open / Roland Garros,
 Wimbledon, or US Open. Return grand_slam null when the tournament is uncertain or is not a Grand Slam.

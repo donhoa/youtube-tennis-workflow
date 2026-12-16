@@ -11,6 +11,7 @@ from clips_catalog.tag_clips import (
     ClipMetadata,
     GeminiClipAnalysis,
     GrandSlam,
+    TAGGING_PROMPT,
     build_keywords,
     gemini_response_schema,
     main,
@@ -75,6 +76,36 @@ class GeminiResponseSchemaTests(unittest.TestCase):
         invalid_enum = {**payload, "pacing": "unrecognized-pace"}
         with self.assertRaises(ValidationError):
             ClipMetadata.model_validate_json(json.dumps(invalid_enum))
+
+    def test_description_prompt_and_schema_require_names_for_identified_players(self):
+        instruction = "explicitly name every player identified in players"
+        self.assertIn(instruction, TAGGING_PROMPT)
+        self.assertIn("generic phrasing only when players is empty", TAGGING_PROMPT)
+
+        schema_description = (
+            GeminiClipAnalysis.model_json_schema()["properties"]["description"]["description"]
+        )
+        self.assertIn(instruction, schema_description.lower())
+        self.assertIn("generic phrasing only when players is empty", schema_description.lower())
+
+        payload = {
+            "is_quick_cuts": False,
+            "pacing": "medium-pace",
+            "format": "single-shot",
+            "cinematic": False,
+            "hero_shot": False,
+            "framing": ["wide-shot"],
+            "players": ["sinner", "alcaraz"],
+            "court_surface": ["court-clay"],
+            "setting": ["on-court"],
+            "actions": ["shot-forehand"],
+            "description": "Jannik Sinner hits a forehand as Carlos Alcaraz moves across the clay court.",
+            "confidence": "high",
+            "needs_review": False,
+        }
+        analysis = GeminiClipAnalysis.model_validate_json(json.dumps(payload))
+        self.assertIn("Jannik Sinner", analysis.description)
+        self.assertIn("Carlos Alcaraz", analysis.description)
 
 
 class GrandSlamAndKeywordTests(unittest.TestCase):
