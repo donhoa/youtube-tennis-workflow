@@ -1,30 +1,20 @@
 # Tennis YouTube Channel — AI Editing Workflow
 
-An automated clip-finding and DaVinci Resolve timeline-population pipeline designed for tennis analysis YouTube channels.
-
----
+A collection of tools for tennis clip cataloging, voiceover generation, and short-form video production.
 
 ## Overview
 
-This pipeline eliminates the manual bottleneck of searching through hours of match footage to find clips that match voiceover scripts:
-1. **Phase 1 (Clip Tagger):** Uses **Gemini 3.8 Flash** with native video recognition (or optional `ffmpeg` frame extraction) to catalog shot type, players, camera angles, and emotions into `clip_library.json`.
-2. **Phase 1b (Clip Search):** Natural language & player search over your local clip library.
-3. **Phase 2 (Voiceover Matcher):** Pulls the written script from Google Docs and matches sentences to optimal clips using Gemini, generating `edit_plan.json`.
-4. **Phase 2b (Voiceover Generator):** Converts written script to individual audio clips using Gemini's native TTS API with segment caching (`generate_voiceover.py`).
-5. **Phase 3 (Resolve Timeline Populator):** Connects to DaVinci Resolve via its Python API, aligns clips to voiceover audio using word-level OpenAI Whisper timestamps, and places clips with confidence markers on the timeline.
+- **Current tennis cataloger:** `clips_catalog/tag_clips.py` organizes clips and exports structured DaVinci Resolve metadata. See the [cataloger guide](clips_catalog/README.md).
+- **Voiceover generator:** `generate_voiceover.py` creates cached audio segments using Gemini TTS.
+- **Short-form video workflow:** see [`shorts-pipeline/README.md`](shorts-pipeline/README.md).
 
 ---
 
 ## Prerequisites
 
-- **Python 3.10 - 3.12**
-- **ffmpeg** installed on system path (`brew install ffmpeg`)
-- **DaVinci Resolve** (Free or Studio) on macOS
-  - Enable external scripting: *Resolve Preferences → General → External scripting: Local Network*
-- API Keys:
-  - `GEMINI_API_KEY` (for Gemini-based scripts)
-  - `ANTHROPIC_API_KEY` (for Claude-based scripts)
-- Google Cloud OAuth credentials (`credentials.json`) with Google Docs API enabled
+- Python 3.10–3.12
+- A `GEMINI_API_KEY` for the cataloger and voiceover generator
+- DaVinci Resolve to import the cataloger's generated metadata CSV
 
 ---
 
@@ -42,104 +32,63 @@ This pipeline eliminates the manual bottleneck of searching through hours of mat
    source venv/bin/activate
    ```
 
-3. **Install dependencies:**
+3. **Install the dependencies for the tool you plan to use:**
    ```bash
-   pip install -r requirements.txt
+   pip install -r clips_catalog/requirements.txt  # Tennis clip cataloger
+   pip install -r requirements.txt                # Voiceover generator
    ```
 
-4. **Configure environment:**
+4. **Set your Gemini API key:**
    ```bash
-   cp .env.example .env
-   # Edit .env and fill in your API keys
+   export GEMINI_API_KEY="your-api-key"
    ```
-
-5. **Google Docs OAuth setup (for Phase 2):**
-   - In Google Cloud Console, enable **Google Docs API**.
-   - Create an OAuth 2.0 Client ID for **Desktop App**.
-   - Download the client secret JSON file and save it as `credentials.json` in the project root.
 
 ---
 
-## Usage Workflow
+## Usage
 
-### 1. Tag Clips
-```bash
-# Default: High-speed native video recognition using Gemini 3.8 Flash
-python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
-    --tournament "Roland Garros 2024" --surface "Clay"
+### Tennis clip cataloger
 
-# Optional: Fall back to ffmpeg frame extraction
-python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
-    --use-frames
+Set the library directory outside the repository. The cataloger creates this layout:
 
-# Optional: Adjust retry attempts (default is 5 with exponential backoff for 503 spikes):
-python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
-    --max-retries 7
-
-# Optional: Switch model if 3.8 is under sustained regional high demand:
-python clip_tagger_gemini.py --folder /path/to/clips/RolandGarros2024 \
-    --model gemini-2.5-flash
+```text
+tennis-library/
+├── 01_Unprocessed/       # Add raw video files here
+├── 02_Cataloged/         # Processed files, grouped by the first player slug
+├── catalog.json          # Resumable catalog and source of truth
+└── metadata.csv          # DaVinci Resolve metadata export
 ```
 
-### Standalone DaVinci Resolve Catalog
-
-The separate cataloger exports structured metadata and keywords for DaVinci Resolve:
-
 ```bash
-# Catalog clips from 01_Unprocessed/ in the library directory.
+# Catalog clips from 01_Unprocessed/ using gemini-3.5-flash-lite by default.
 python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
 
-# After editing catalog.json, rebuild keywords and metadata.csv without Gemini.
+# Rebuild keywords and metadata.csv from catalog.json without calling Gemini.
 python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library --sync-only
 ```
 
-It defaults to `gemini-3.5-flash-lite`, records a specific Grand Slam when visually identifiable, and requires descriptions to name every identified player. `--sync-only` atomically rebuilds catalog keywords and `metadata.csv`. See [the cataloger guide](clips_catalog/README.md) for setup, library layout, and keyword conventions.
+The default model is `gemini-3.5-flash-lite`. Descriptions name every identified player, and
+specific Grand Slam tournaments are tagged when visually identifiable. `--sync-only` rebuilds
+keywords from the structured catalog and regenerates the CSV without Gemini. Follow the
+[cataloger guide](clips_catalog/README.md) for dependencies, detailed library behavior, and
+DaVinci Resolve import instructions.
 
-### 2. Search Clips
-```bash
-python clip_search_gemini.py --folder /path/to/clips/RolandGarros2024 \
-    --query "Alcaraz running forehand winner break point"
-```
+### Generate voiceover audio (Gemini TTS)
 
-### 3. Match Script to Clips
-```bash
-python voiceover_matcher.py \
-    --doc "https://docs.google.com/document/d/YOUR_DOC_ID/edit" \
-    --library /path/to/clips/RolandGarros2024/clip_library.json
-```
+Install the root `requirements.txt` dependencies before using this script.
 
-### 4. Generate Voiceover Audio (Gemini TTS)
 ```bash
-# Generate individual segment WAV files (Algenib voice, gemini-3.8-flash-lite-tts, temperature 1.0,
-# speech style "warm and neutral delivery with micro-pauses"; script text is sent verbatim):
+# Generate individual segment WAV files; script text is sent verbatim.
 python generate_voiceover.py --script /path/to/script.txt
 
-# Customize voice or style (--style none / TTS_STYLE="" disables it; TTS_TEMPERATURE overrides temperature):
+# Customize voice or style.
 python generate_voiceover.py --script /path/to/script.txt --voice Puck
 python generate_voiceover.py --script /path/to/script.txt --style "High-energy match commentator"
 
-# Regenerate specific paragraphs only (e.g. segments 2 and 4):
+# Regenerate specific paragraphs only (e.g. segments 2 and 4).
 python generate_voiceover.py --script /path/to/script.txt --segments 2,4
 
-# Preview available voices:
+# Preview available voices.
 python generate_voiceover.py --list-voices
 ```
-
-### 5. Populate DaVinci Resolve Timeline
-```bash
-# Timestamp-accurate placement with Whisper:
-python resolve_populator_v2.py \
-    --plan /path/to/clips/RolandGarros2024/edit_plan.json \
-    --clips /path/to/clips/RolandGarros2024 \
-    --voiceover voiceovers/script/voiceover.wav
-```
-
----
-
-## Resolve Marker Guide
-
-- 🟢 **Green**: High confidence clip match
-- 🟡 **Yellow**: Medium confidence (quick review recommended)
-- 🔴 **Red**: Low confidence / placeholder (replace manually)
-- 🔵 **Blue**: Whisper alignment fallback (check timeline position)
 
