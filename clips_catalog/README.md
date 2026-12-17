@@ -83,6 +83,31 @@ Scripts may use Markdown headings with body text or blank-line-separated blocks.
 
 Review is opt-in. The script does not call a model by itself: `--review` without a configured provider records a transparent `skipped` status and note. To enable review, set `TIMELINE_REVIEWER=package.module:function` to a Python callable accepting `(payload, model=...)`; `--reviewer-model` supplies its model identifier (or may itself be `module:function`). For each beat, the hook receives script text and duration, the chosen candidate, runner-ups, and prior selected file paths—not media bytes—and returns a mapping with optional `flags`, `notes`, and `swap_to`. Swaps are applied only when `swap_to` is one of that beat's supplied runner-ups. No network/model dependency is added by this script.
 
+## DaVinci Resolve Lua timeline generator
+
+`generate_resolve_timeline.py` is a separate, script-driven alternative to the FCPXML exporter above; it does not replace or remove the FCPXML matching workflow. It reads a plain-text or Markdown script, splits its lines into sentence beats, and matches them against existing catalog media using player names, tournament and year cues, shot/action tags, descriptions, filenames, and paths. Reused clips are skipped while unused alternatives are available, and adjacent beats use different clips whenever more than one candidate exists. Missing or unsafe paths are reported and excluded; generation stops if no usable media remains.
+
+The default catalog is `clips_catalog/catalog.json`, the default media root is `/Users/donhoang/02_Cataloged`, and the default generated Lua file is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`. Use `--media-root` and `--output` to override those locations. By default all usable catalog clips are candidates; `--sample` uses a deterministic sample of 20 clips, or pass a count such as `--sample 8`. `--all` explicitly selects the full catalog.
+
+```bash
+python3 clips_catalog/generate_resolve_timeline.py \
+  --catalog /path/to/tennis-library/catalog.json \
+  --script /path/to/script.md
+```
+
+For a quick subset or alternate output path:
+
+```bash
+python3 clips_catalog/generate_resolve_timeline.py \
+  --catalog /path/to/tennis-library/catalog.json \
+  --script /path/to/script.md \
+  --media-root /Users/donhoang/02_Cataloged \
+  --sample 8 \
+  --output /tmp/build_tennis_timeline.lua
+```
+
+The command prints the number of matched beats and writes a Lua script that sets the active project's timeline to 24 fps and 1920x1080, creates a new timeline, then imports and appends every matched existing clip. It logs import and append errors as `FAILED:`. The script does not delete or replace timelines. To run it, open the target project in DaVinci Resolve and choose **Workspace > Scripts > Utility > build_tennis_timeline**. The generated script is installed in Resolve's user `Fusion/Scripts/Utility` folder by default. This workflow does not use WAV voiceovers and does not alter the FCPXML exporter.
+
 Smart Bin keyword conventions are intentionally distinct:
 
 - Players: `player-<full-name-slug>` (for example, `player-jannik-sinner`, `player-carlos-alcaraz`)
