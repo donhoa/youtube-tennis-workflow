@@ -63,9 +63,38 @@ checkpointed when a duration changes. `metadata.csv` uses the headers `Clip Name
 
 Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. Keywords are comma-separated in the CSV cell.
 
-## Draft timeline matching
+## QA plan and DaVinci Resolve Lua timeline
 
-`match_timeline.py` assigns script beats to local catalog media using matching player, tournament, year, action, framing, and description cues. WAVs are paired to script sections by leading numeric prefixes when possible, then by sorted order. A section/audio count mismatch is reported and stops output generation so content cannot be silently dropped. WAV durations are read locally with `ffprobe`; install FFmpeg before running.
+`match_timeline.py` can create an auditable, ordered `timeline_plan.json` and a DaVinci Resolve Lua script from the same script and catalog. The catalog default is `clips_catalog/catalog.json` to match this repository's layout; the media root defaults to `/Users/donhoang/02_Cataloged`. Relative paths are rooted there, and a leading `02_Cataloged/` is removed before resolution. Use `--media-root` for another library.
+
+```bash
+python3 clips_catalog/match_timeline.py \
+  --script /path/to/script.md \
+  --catalog /path/to/tennis-library/catalog.json \
+  --media-root /path/to/tennis-library/02_Cataloged \
+  --plan-out timeline_plan.json \
+  --lua-out /tmp/build_tennis_timeline.lua \
+  --sample
+```
+
+By default, and with `--sample`, matching uses these stable IDs in order: `TEN-000014`, `TEN-000011`, `TEN-000003`, `TEN-000013`, `TEN-000016`, and `TEN-000018`. Use `--all` to explicitly use every usable catalog clip instead. It does not silently substitute other clips when the fixed sample is incomplete; missing IDs and files are recorded in the plan audit. Matching considers player names, stroke/action signals, tournament and surface terms, and keyword overlap. Repeating the same `clip_id` in adjacent beats is blocked. Recent repeats receive a recency-decaying penalty across the last four selections; surface and tournament streaks and identical consecutive stroke/angle tags are also penalized. Low-scoring beats prefer player-matched clips or tagged B-roll/reaction footage.
+
+The plan is written before the Lua output and is the QA handoff. Each beat row contains `beat_index`, `beat_text`, `clip_id`, `resolved_path`, `player`, `stroke`, `tournament`, `surface`, `duration_sec`, `match_score`, `penalties_applied`, and `exists_on_disk`; missing catalog entries are listed separately under `missing_candidates`. If a beat has no usable selection, the plan is still written with an unresolved row and no Lua file is generated. The default Lua destination is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`.
+
+After reviewing or swapping clip IDs and paths in the plan, regenerate Lua without reading the script or rerunning matching:
+
+```bash
+python3 clips_catalog/match_timeline.py \
+  --from-plan timeline_plan.json \
+  --media-root /path/to/tennis-library/02_Cataloged \
+  --lua-out /tmp/approved_tennis_timeline.lua
+```
+
+`--from-plan` validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
+
+## FCPXML draft timeline matching
+
+The earlier voiceover/FCPXML workflow remains available by supplying `--audio-dir`. WAVs are paired to script sections by leading numeric prefixes when possible, then by sorted order. A section/audio count mismatch is reported and stops output generation so content cannot be silently dropped. WAV durations are read locally with `ffprobe`; install FFmpeg before running.
 
 ```bash
 python3 clips_catalog/match_timeline.py \
@@ -79,7 +108,7 @@ python3 clips_catalog/match_timeline.py \
   --include-audio
 ```
 
-Scripts may use Markdown headings with body text or blank-line-separated blocks. Use matching leading numbers in section headings and WAV filenames, such as `## 2 Finals` and `02_finals.wav`. The catalog's `relative_path` values resolve from the catalog file's directory; `file_path` is also accepted. Existing media paths are required. The matcher can reuse a clip when necessary to cover a longer beat, and records the selected paths, alternatives, scoring context, frame-aligned timing, and source trims in the JSON plan.
+Scripts may use Markdown headings with body text or blank-line-separated blocks. Use matching leading numbers in section headings and WAV filenames, such as `## 2 Finals` and `02_finals.wav`. In FCPXML mode, the catalog's `relative_path` values resolve from the catalog file's directory; `file_path` is also accepted. The matcher records selected paths, alternatives, scoring context, frame-aligned timing, and source trims in its draft JSON.
 
 Review is opt-in. The script does not call a model by itself: `--review` without a configured provider records a transparent `skipped` status and note. To enable review, set `TIMELINE_REVIEWER=package.module:function` to a Python callable accepting `(payload, model=...)`; `--reviewer-model` supplies its model identifier (or may itself be `module:function`). For each beat, the hook receives script text and duration, the chosen candidate, runner-ups, and prior selected file paths—not media bytes—and returns a mapping with optional `flags`, `notes`, and `swap_to`. Swaps are applied only when `swap_to` is one of that beat's supplied runner-ups. No network/model dependency is added by this script.
 

@@ -7,17 +7,26 @@ from pathlib import Path
 from unittest.mock import patch
 
 from clips_catalog.match_timeline import (
+    DEFAULT_CATALOG,
+    DEFAULT_LUA_OUT,
+    RESOLVE_PLAN_FIELDS,
+    SAMPLE_CLIP_IDS,
     Section,
     allocate_frames,
     apply_review_response,
     beat_features,
+    build_resolve_plan,
     clip_features,
     load_clips,
+    load_approved_plan,
+    load_resolve_candidates,
     main,
     match_beats,
     pair_sections_and_audio,
     parse_script,
+    parse_args,
     probe_duration_sec,
+    _rank_resolve_candidates,
     score_candidates,
     split_beats,
 )
@@ -257,6 +266,300 @@ class TimelineMatcherTests(unittest.TestCase):
                 with patch("clips_catalog.match_timeline.subprocess.run", **patch_args):
                     with self.assertRaises((RuntimeError, ValueError)):
                         probe_duration_sec(media)
+
+    def _resolve_catalog(self, root, entries):
+        media_root = root / "02_Cataloged"
+        media_root.mkdir()
+        records = []
+        for index, entry in enumerate(entries, 1):
+            relative_path = entry.get("relative_path", f"clip-{index}.mp4")
+            disk_path = media_root / relative_path.removeprefix("02_Cataloged/")
+            disk_path.parent.mkdir(parents=True, exist_ok=True)
+            if entry.get("exists", True):
+                disk_path.touch()
+            records.append({
+                key: value for key, value in entry.items()
+                if key != "exists"
+            } | {"relative_path": relative_path})
+        catalog_path = root / "catalog.json"
+        catalog_path.write_text(json.dumps({"clips": records}), encoding="utf-8")
+        return catalog_path, media_root
+
+    def test_resolve_cli_defaults_and_fixed_sample_ids(self):
+        args = parse_args(["--script", "script.md"])
+        self.assertEqual(DEFAULT_CATALOG, args.catalog)
+        self.assertEqual("timeline_plan.json", args.plan_out)
+        self.assertEqual(DEFAULT_LUA_OUT, args.lua_out)
+        self.assertEqual("sample", args.candidate_mode)
+        self.assertEqual("all", parse_args(["--script", "script.md", "--all"]).candidate_mode)
+        self.assertEqual("sample", parse_args(["--script", "script.md", "--sample"]).candidate_mode)
+        with patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                parse_args(["--script", "script.md", "--sample", "--all"])
+            with self.assertRaises(SystemExit):
+                parse_args(["--from-plan", "approved.json", "--all"])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            entries = [
+                {"clip_id": clip_id, "relative_path": f"{clip_id}.mp4"}
+                for clip_id in (*SAMPLE_CLIP_IDS, "TEN-999999")
+            ]
+            catalog, media_root = self._resolve_catalog(root, entries)
+            candidates, missing = load_resolve_candidates(catalog, media_root, "sample")
+            self.assertEqual(list(SAMPLE_CLIP_IDS), [candidate["clip_id"] for candidate in candidates])
+            self.assertEqual([], missing)
+
+    def test_resolve_media_path_prefix_and_missing_files_are_audited(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {"clip_id": "present", "relative_path": "02_Cataloged/player/clip.mp4"},
+                {"clip_id": "missing", "relative_path": "missing.mp4", "exists": False},
+            ])
+            candidates, missing = load_resolve_candidates(catalog, media_root, "all")
+            self.assertEqual(str((media_root / "player/clip.mp4").resolve()), candidates[0]["resolved_path"])
+            self.assertEqual(
+                [{"clip_id": "missing", "source_path": "missing.mp4",
+                  "resolved_path": str((media_root / "missing.mp4").resolve()),
+                  "exists_on_disk": False, "reason": "media file does not exist"}],
+                missing,
+            )
+
+    def test_resolve_matching_blocks_adjacent_clip_and_applies_recent_and_streak_penalties(self):
+        def candidate(clip_id, *, surface=None, tournament=None, stroke=None, angles=()):
+            return {
+                "clip_id": clip_id,
+                "resolved_path": f"/media/{clip_id}.mp4",
+                "player": None,
+                "players": set(),
+                "stroke": stroke,
+                "strokes": {stroke} if stroke else set(),
+                "tournament": tournament,
+                "surface": surface,
+                "duration_sec": 4.0,
+                "tokens": set(),
+                "angles": set(angles),
+                "tags": set(),
+            }
+
+        repeated = candidate("repeat")
+        self.assertEqual([], _rank_resolve_candidates("A neutral beat.", [repeated], [{"clip_id": "repeat"}]))
+
+        repeat_penalty = _rank_resolve_candidates(
+            "A neutral beat.",
+            [repeated, candidate("other")],
+            [{"clip_id": "repeat"}, {"clip_id": "other"}],
+        )
+        repeat = next(item for item in repeat_penalty if item["candidate"]["clip_id"] == "repeat")
+        self.assertIn(
+            "recent repeat with recency decay (1 in last 2 selections): -8",
+            repeat["penalties"],
+        )
+        older_repeat = _rank_resolve_candidates(
+            "A neutral beat.",
+            [repeated, candidate("fresh")],
+            [
+                {"clip_id": "repeat"},
+                {"clip_id": "older"},
+                {"clip_id": "newer"},
+                {"clip_id": "fresh"},
+            ],
+        )
+        older = next(item for item in older_repeat if item["candidate"]["clip_id"] == "repeat")
+        self.assertIn(
+            "recent repeat with recency decay (1 in last 4 selections): -4",
+            older["penalties"],
+        )
+
+        history = [
+            {"clip_id": "hard-1", "surface": "hard", "tournament": "Wimbledon", "stroke": "forehand", "angles": {"wide-shot"}},
+            {"clip_id": "hard-2", "surface": "hard", "tournament": "Wimbledon", "stroke": "forehand", "angles": {"wide-shot"}},
+        ]
+        ranked = _rank_resolve_candidates(
+            "A neutral point.",
+            [
+                candidate("hard-next", surface="hard", tournament="Wimbledon", stroke="forehand", angles=("wide-shot",)),
+                candidate("clay-other", surface="clay", tournament="French Open", stroke="backhand", angles=("close-up",)),
+            ],
+            history,
+        )
+        same = next(item for item in ranked if item["candidate"]["clip_id"] == "hard-next")
+        self.assertIn("surface streak (3+ same surface while alternatives exist): -5", same["penalties"])
+        self.assertIn("tournament streak (2+ same tournament while alternatives exist): -4", same["penalties"])
+        self.assertIn("identical consecutive stroke tag: -2", same["penalties"])
+        self.assertIn("identical consecutive angle tag (wide-shot): -2", same["penalties"])
+
+    def test_resolve_low_score_fallback_prefers_player_then_tagged_reaction(self):
+        def candidate(clip_id, players=(), tags=(), tokens=()):
+            return {
+                "clip_id": clip_id,
+                "resolved_path": f"/media/{clip_id}.mp4",
+                "player": next(iter(players), None),
+                "players": set(players),
+                "stroke": None,
+                "strokes": set(),
+                "tournament": None,
+                "surface": None,
+                "duration_sec": 4.0,
+                "tokens": set(tokens),
+                "angles": set(),
+                "tags": set(tags),
+            }
+
+        history = [
+            {"clip_id": "sinner", "surface": None, "tournament": None, "stroke": None, "angles": set()},
+            {"clip_id": "other", "surface": None, "tournament": None, "stroke": None, "angles": set()},
+            {"clip_id": "sinner", "surface": None, "tournament": None, "stroke": None, "angles": set()},
+            {"clip_id": "other", "surface": None, "tournament": None, "stroke": None, "angles": set()},
+        ]
+        player_ranked = _rank_resolve_candidates(
+            "Sinner describes a neutral statistic.",
+            [candidate("sinner", players=("jannik-sinner",)), candidate("generic")],
+            history,
+        )
+        self.assertEqual("sinner", player_ranked[0]["candidate"]["clip_id"])
+        self.assertTrue(any("matching player clip" in item for item in player_ranked[0]["penalties"]))
+
+        broll_ranked = _rank_resolve_candidates(
+            "An abstract statistic.",
+            [candidate("ordinary"), candidate("reaction", tags=("reaction",))],
+            [],
+        )
+        self.assertEqual("reaction", broll_ranked[0]["candidate"]["clip_id"])
+        self.assertTrue(any("tagged B-roll/reaction" in item for item in broll_ranked[0]["penalties"]))
+
+    def test_resolve_plan_has_exact_ordered_row_shape_and_is_written_before_lua(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {
+                "clip_id": "TEN-000014",
+                "relative_path": "02_Cataloged/sinner.mp4",
+                "players": ["jannik-sinner"],
+                "keywords": ["shot-forehand", "slam-wimbledon"],
+                "tournament": "Wimbledon",
+                "court_surface": ["court-grass"],
+                "duration_sec": 5.25,
+                },
+                {"clip_id": "TEN-000011", "relative_path": "court.mp4", "keywords": ["b-roll"]},
+                {"clip_id": "TEN-000003", "relative_path": "gone.mp4", "exists": False},
+            ])
+            script = root / "script.md"
+            script.write_text("# Wimbledon\nSinner hits a forehand. An abstract statistic.", encoding="utf-8")
+            candidates, missing = load_resolve_candidates(catalog, media_root, "sample")
+            plan = build_resolve_plan(
+                script.read_text(encoding="utf-8"), candidates, missing,
+                script, media_root, "sample",
+            )
+            self.assertEqual([1, 2], [row["beat_index"] for row in plan["beats"]])
+            self.assertTrue(all(tuple(row) == RESOLVE_PLAN_FIELDS for row in plan["beats"]))
+            self.assertEqual(
+                ["TEN-000003", "TEN-000013", "TEN-000016", "TEN-000018"],
+                [item["clip_id"] for item in plan["missing_candidates"]],
+            )
+
+            plan_path = root / "plan.json"
+            lua_path = root / "out" / "timeline.lua"
+
+            def assert_plan_precedes_lua(rows, output):
+                self.assertTrue(plan_path.is_file())
+                self.assertEqual(lua_path, output)
+
+            with patch("clips_catalog.match_timeline.write_resolve_lua", side_effect=assert_plan_precedes_lua):
+                self.assertEqual(0, main([
+                    "--script", str(script), "--catalog", str(catalog),
+                    "--media-root", str(media_root), "--all",
+                    "--plan-out", str(plan_path), "--lua-out", str(lua_path),
+                ]))
+            saved = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual([1, 2], [row["beat_index"] for row in saved["beats"]])
+
+    def test_from_plan_bypasses_scoring_and_skips_missing_media(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media_root = root / "02_Cataloged"
+            media_root.mkdir()
+            existing = media_root / 'quoted" clip.mp4'
+            existing.touch()
+            rows = [
+                {
+                    "beat_index": index,
+                    "beat_text": "Approved beat.",
+                    "clip_id": f"TEN-{index:06d}",
+                    "resolved_path": str(path),
+                    "player": None,
+                    "stroke": None,
+                    "tournament": None,
+                    "surface": None,
+                    "duration_sec": 4.0,
+                    "match_score": 1.0,
+                    "penalties_applied": [],
+                    "exists_on_disk": True,
+                }
+                for index, path in enumerate([existing, media_root / "missing.mp4"], 1)
+            ]
+            plan_path = root / "approved.json"
+            plan_path.write_text(json.dumps({"beats": rows}), encoding="utf-8")
+            lua_path = root / "timeline.lua"
+            with patch("clips_catalog.match_timeline._rank_resolve_candidates", side_effect=AssertionError):
+                with patch("sys.stderr"):
+                    self.assertEqual(0, main([
+                        "--from-plan", str(plan_path),
+                        "--media-root", str(media_root),
+                        "--lua-out", str(lua_path),
+                    ]))
+            lua = lua_path.read_text(encoding="utf-8")
+            self.assertIn('quoted\\" clip.mp4', lua)
+            self.assertNotIn("missing.mp4", lua)
+            self.assertIn('timelineFrameRate = "24"', lua)
+            self.assertIn('timelineResolutionWidth = "1920"', lua)
+            self.assertIn("CreateEmptyTimeline", lua)
+            self.assertIn("pool:ImportMedia({clip.path})", lua)
+            self.assertIn("pool:AppendToTimeline({imported[1]})", lua)
+            self.assertIn('print("FAILED: import " .. clip.path)', lua)
+            self.assertIn('print("FAILED: append " .. clip.path)', lua)
+
+    def test_no_media_still_writes_auditable_plan_and_does_not_write_lua(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {"clip_id": "TEN-000014", "relative_path": "missing.mp4", "exists": False},
+            ])
+            script = root / "script.md"
+            script.write_text("A tennis point.", encoding="utf-8")
+            plan_path = root / "plan.json"
+            lua_path = root / "timeline.lua"
+            with patch("sys.stderr"):
+                self.assertEqual(2, main([
+                    "--script", str(script),
+                    "--catalog", str(catalog),
+                    "--media-root", str(media_root),
+                    "--all",
+                    "--plan-out", str(plan_path),
+                    "--lua-out", str(lua_path),
+                ]))
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertFalse(lua_path.exists())
+            self.assertFalse(plan["beats"][0]["exists_on_disk"])
+            self.assertIsNone(plan["beats"][0]["clip_id"])
+            self.assertEqual(["TEN-000014"], [item["clip_id"] for item in plan["missing_candidates"]])
+
+    def test_from_plan_rejects_rows_outside_the_exact_approved_shape(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media_root = root / "02_Cataloged"
+            media_root.mkdir()
+            plan_path = root / "invalid.json"
+            plan_path.write_text(json.dumps({"beats": [{"beat_index": 1, "unexpected": True}]}), encoding="utf-8")
+            lua_path = root / "timeline.lua"
+            with patch("sys.stderr"):
+                self.assertEqual(2, main([
+                    "--from-plan", str(plan_path),
+                    "--media-root", str(media_root),
+                    "--lua-out", str(lua_path),
+                ]))
+            self.assertFalse(lua_path.exists())
 
 
 if __name__ == "__main__":

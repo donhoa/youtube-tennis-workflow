@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match scripted voiceover beats to local tennis clips and export FCPXML."""
+"""Match scripted tennis beats to local clips and produce QA plans or FCPXML."""
 
 import argparse
 import importlib
@@ -11,11 +11,38 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
 
 DEFAULT_CATALOG = "clips_catalog/catalog.json"
+DEFAULT_MEDIA_ROOT = "/Users/donhoang/02_Cataloged"
+DEFAULT_LUA_OUT = (
+    "~/Library/Application Support/Blackmagic Design/DaVinci Resolve/"
+    "Fusion/Scripts/Utility/build_tennis_timeline.lua"
+)
+SAMPLE_CLIP_IDS = (
+    "TEN-000014",
+    "TEN-000011",
+    "TEN-000003",
+    "TEN-000013",
+    "TEN-000016",
+    "TEN-000018",
+)
+RESOLVE_PLAN_FIELDS = (
+    "beat_index",
+    "beat_text",
+    "clip_id",
+    "resolved_path",
+    "player",
+    "stroke",
+    "tournament",
+    "surface",
+    "duration_sec",
+    "match_score",
+    "penalties_applied",
+    "exists_on_disk",
+)
 PLAYER_ALIASES = {
     "sinner": "jannik-sinner",
     "alcaraz": "carlos-alcaraz",
@@ -107,14 +134,37 @@ class Section:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Match script beats to catalog clips and export a Resolve FCPXML timeline."
+        description="Match script beats to local tennis clips and generate a QA plan and Resolve Lua timeline."
     )
     parser.add_argument("--catalog", default=DEFAULT_CATALOG, help=f"Clip catalog JSON (default: {DEFAULT_CATALOG}).")
-    parser.add_argument("--script", required=True, help="UTF-8 .txt or .md section/block script.")
-    parser.add_argument("--audio-dir", required=True, help="Directory containing section WAV voiceovers.")
+    parser.add_argument("--script", help="UTF-8 .txt or .md script; required unless --from-plan is used.")
+    parser.add_argument("--audio-dir", help="Optional legacy FCPXML mode: directory containing section WAV voiceovers.")
     parser.add_argument("--output-fcpxml", default="draft_timeline.fcpxml", help="FCPXML output path.")
     parser.add_argument("--output-shotlist", default="shot_list.md", help="Markdown shot-list output path.")
     parser.add_argument("--draft-json", default="draft_matches.json", help="Machine-readable matching plan path.")
+    parser.add_argument("--plan-out", default="timeline_plan.json", help="QA plan JSON output path.")
+    parser.add_argument("--lua-out", default=DEFAULT_LUA_OUT, help=f"Resolve Lua output path (default: {DEFAULT_LUA_OUT}).")
+    parser.add_argument(
+        "--media-root",
+        default=DEFAULT_MEDIA_ROOT,
+        help=f"Root containing cataloged media (default: {DEFAULT_MEDIA_ROOT}).",
+    )
+    parser.add_argument("--from-plan", help="Generate Lua from a QA-approved timeline plan without scoring.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--sample",
+        dest="candidate_mode",
+        action="store_const",
+        const="sample",
+        help="Use the fixed six-clip sample: TEN-000014, TEN-000011, TEN-000003, TEN-000013, TEN-000016, TEN-000018.",
+    )
+    selection.add_argument(
+        "--all",
+        dest="candidate_mode",
+        action="store_const",
+        const="all",
+        help="Explicitly use all usable catalog clips instead of the fixed sample.",
+    )
     parser.add_argument("--review", action="store_true", help="Ask a configured reviewer to review each beat.")
     parser.add_argument("--reviewer-model", help="Reviewer model ID, passed to the configured provider hook.")
     parser.add_argument("--fps", type=int, default=24, help="Timeline frame rate (positive integer, default: 24).")
@@ -126,8 +176,21 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.fps <= 0:
         parser.error("--fps must be a positive integer.")
-    if Path(args.script).suffix.lower() not in {".txt", ".md"}:
+    if args.script and Path(args.script).suffix.lower() not in {".txt", ".md"}:
         parser.error("--script must be a .txt or .md file.")
+    if args.from_plan:
+        if args.script:
+            parser.error("--from-plan cannot be combined with --script; the approved plan is used directly.")
+        if args.audio_dir or args.review or args.include_audio:
+            parser.error("--from-plan cannot be combined with FCPXML/audio/review options.")
+        if args.candidate_mode is not None:
+            parser.error("--from-plan cannot be combined with --sample or --all.")
+    elif not args.script:
+        parser.error("--script is required unless --from-plan is used.")
+    elif args.candidate_mode is None:
+        args.candidate_mode = "sample"
+    if not args.from_plan and not args.audio_dir and (args.review or args.include_audio):
+        parser.error("--review and --include-audio require --audio-dir (FCPXML mode).")
     return args
 
 
@@ -837,22 +900,508 @@ def create_plan(args, reviewer_provider=None) -> tuple[dict, list[Section]]:
     }, sections
 
 
+def _record_text_values(record: dict, key: str) -> list[str]:
+    metadata = _metadata(record)
+    value = record.get(key, metadata.get(key, []))
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if isinstance(item, (str, int, float))]
+    return []
+
+
+def _resolve_media_under_root(raw_path: str, media_root: Path) -> Path:
+    root = media_root.expanduser().resolve()
+    normalized = raw_path.replace("\\", "/")
+    posix_path = PurePosixPath(normalized)
+    if posix_path.is_absolute():
+        resolved = Path(normalized).expanduser().resolve()
+    else:
+        if ".." in posix_path.parts:
+            raise ValueError(f"unsafe relative media path: {raw_path}")
+        parts = posix_path.parts
+        if parts and parts[0] == "02_Cataloged":
+            parts = parts[1:]
+        if not parts:
+            raise ValueError(f"media path does not name a file: {raw_path}")
+        resolved = root.joinpath(*parts).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise ValueError(f"media path escapes media root {root}: {raw_path}") from error
+    return resolved
+
+
+def _first_metadata_text(record: dict, *keys: str) -> Optional[str]:
+    metadata = _metadata(record)
+    for key in keys:
+        value = record.get(key, metadata.get(key))
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+    return None
+
+
+def _stroke_tags(text: str) -> list[str]:
+    lowered = text.casefold()
+    return [
+        stroke for stroke, terms in (
+            ("backhand", ("backhand",)),
+            ("forehand", ("forehand",)),
+            ("serve", ("serve", "serves", "serving")),
+            ("return", ("return", "returns", "returning")),
+        )
+        if any(term in lowered for term in terms)
+    ]
+
+
+ANGLE_TAGS = ("wide-shot", "close-up", "medium-shot", "overhead", "high-angle", "low-angle", "court-level")
+FALLBACK_TAGS = ("b-roll", "broll", "reaction", "crowd", "celebration", "frustration", "interview")
+
+
+def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Optional[dict], Optional[dict]]:
+    clip_id = str(record.get("clip_id", f"clip-{index}"))
+    raw_path = record.get("relative_path") or record.get("file_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, {
+            "clip_id": clip_id,
+            "source_path": raw_path if isinstance(raw_path, str) else None,
+            "resolved_path": None,
+            "exists_on_disk": False,
+            "reason": "missing relative_path/file_path",
+        }
+    try:
+        resolved = _resolve_media_under_root(raw_path, media_root)
+    except (OSError, ValueError) as error:
+        return None, {
+            "clip_id": clip_id,
+            "source_path": raw_path,
+            "resolved_path": None,
+            "exists_on_disk": False,
+            "reason": str(error),
+        }
+    if not resolved.is_file():
+        return None, {
+            "clip_id": clip_id,
+            "source_path": raw_path,
+            "resolved_path": str(resolved),
+            "exists_on_disk": False,
+            "reason": "media file does not exist",
+        }
+
+    players = _record_text_values(record, "players")
+    if not players:
+        player = _first_metadata_text(record, "player")
+        if player:
+            players = [player]
+    tags = []
+    for key in (
+        "keywords", "tags", "actions", "framing", "angle", "camera_angle",
+        "setting", "court_surface",
+    ):
+        tags.extend(_record_text_values(record, key))
+    description = _first_metadata_text(record, "description") or ""
+    searchable_text = " ".join([description, *players, *tags, resolved.name])
+    text_features = _text_features(searchable_text)
+    normalized_players = {_normalize_slug(player) for player in players} | text_features["entities"]
+    stroke = _first_metadata_text(record, "stroke", "shot_type")
+    strokes = _stroke_tags(" ".join([searchable_text, stroke or ""]))
+    surface = _first_metadata_text(record, "surface", "court_surface")
+    if not surface:
+        surface = next(
+            (tag for tag in tags if tag.casefold().startswith("court-") and tag.casefold() not in {
+                "court-indoor", "court-outdoor"
+            }),
+            None,
+        )
+    duration = _valid_duration(record.get("duration_sec"))
+    metadata = _metadata(record)
+    duration = duration or _valid_duration(metadata.get("duration_sec"))
+    candidate = {
+        "clip_id": clip_id,
+        "resolved_path": str(resolved),
+        "player": players[0] if players else (sorted(normalized_players)[0] if normalized_players else None),
+        "players": normalized_players,
+        "stroke": strokes[0] if strokes else None,
+        "strokes": set(strokes),
+        "tournament": _first_metadata_text(record, "tournament", "grand_slam"),
+        "surface": surface,
+        "duration_sec": duration,
+        "tokens": text_features["tokens"],
+        "angles": {
+            angle for angle in ANGLE_TAGS
+            if angle in searchable_text.casefold().replace("_", "-")
+        },
+        "tags": {tag.casefold().replace("_", "-") for tag in tags},
+    }
+    return candidate, None
+
+
+def load_resolve_candidates(catalog_path: Path, media_root: Path, candidate_mode: str) -> tuple[list[dict], list[dict]]:
+    catalog_path = catalog_path.expanduser()
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError(f"Catalog file does not exist: {catalog_path}") from error
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read catalog {catalog_path}: {error}") from error
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("clips"), list):
+        raise ValueError(f"{catalog_path} must be a JSON object with a 'clips' list.")
+    if candidate_mode == "sample":
+        wanted = set(SAMPLE_CLIP_IDS)
+    else:
+        wanted = None
+
+    candidates = []
+    missing = []
+    for index, record in enumerate(catalog["clips"], 1):
+        if not isinstance(record, dict):
+            missing.append({
+                "clip_id": f"entry-{index}",
+                "source_path": None,
+                "resolved_path": None,
+                "exists_on_disk": False,
+                "reason": "catalog entry is not an object",
+            })
+            continue
+        clip_id = str(record.get("clip_id", f"clip-{index}"))
+        candidate, audit = _resolve_candidate(record, index, media_root)
+        if candidate:
+            if wanted is None or clip_id in wanted:
+                candidates.append(candidate)
+        elif audit:
+            missing.append(audit)
+    if wanted is not None:
+        present_ids = {candidate["clip_id"] for candidate in candidates}
+        audited_ids = {item["clip_id"] for item in missing}
+        for clip_id in SAMPLE_CLIP_IDS:
+            if clip_id not in present_ids and clip_id not in audited_ids:
+                missing.append({
+                    "clip_id": clip_id,
+                    "source_path": None,
+                    "resolved_path": None,
+                    "exists_on_disk": False,
+                    "reason": "sample clip ID is not present in the catalog",
+                })
+        order = {clip_id: index for index, clip_id in enumerate(SAMPLE_CLIP_IDS)}
+        candidates.sort(key=lambda item: order[item["clip_id"]])
+    return candidates, missing
+
+
+def _candidate_match_score(beat_text: str, candidate: dict) -> tuple[float, set[str], set[str], set[str]]:
+    features = beat_features(beat_text)
+    player_matches = features["entities"] & candidate["players"]
+    stroke_matches = features["actions"] & {
+        f"shot-{stroke}" for stroke in candidate["strokes"]
+    }
+    tournament_tokens = _text_features(candidate["tournament"] or "")["tokens"]
+    surface_tokens = _text_features(candidate["surface"] or "")["tokens"]
+    tournament_matches = features["slams"] & _text_features(candidate["tournament"] or "")["slams"]
+    shared = features["tokens"] & candidate["tokens"]
+    score = 14 * len(player_matches)
+    score += 9 * len(stroke_matches)
+    score += 9 * len(tournament_matches)
+    score += 4 * len(features["tokens"] & tournament_tokens)
+    score += 3 * len(features["tokens"] & surface_tokens)
+    score += min(10, len(shared) * 2)
+    return score, player_matches, stroke_matches, shared
+
+
+def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: list[dict]) -> list[dict]:
+    previous = history[-1] if history else None
+    available = [
+        candidate for candidate in candidates
+        if previous is None or candidate["clip_id"] != previous["clip_id"]
+    ]
+    ranked = []
+    recent = history[-4:]
+    last_two_surfaces = [item["surface"] for item in history[-2:] if item.get("surface")]
+    previous_tournament = previous.get("tournament") if previous else None
+    previous_stroke = previous.get("stroke") if previous else None
+    previous_angles = previous.get("angles", set()) if previous else set()
+    for candidate in available:
+        score, player_matches, stroke_matches, shared = _candidate_match_score(beat_text, candidate)
+        penalties = []
+        repeat_ages = [
+            distance for distance, item in enumerate(reversed(recent), 1)
+            if item["clip_id"] == candidate["clip_id"]
+        ]
+        if repeat_ages:
+            penalty = sum(max(1, 10 - 2 * (distance - 1)) for distance in repeat_ages)
+            score -= penalty
+            penalties.append(
+                f"recent repeat with recency decay ({len(repeat_ages)} in last {len(recent)} selections): -{penalty}"
+            )
+        if candidate["surface"] and len(last_two_surfaces) == 2 and len(set(last_two_surfaces)) == 1:
+            alternatives = any(
+                item["surface"] and item["surface"] != candidate["surface"]
+                for item in available
+            )
+            if candidate["surface"] == last_two_surfaces[-1] and alternatives:
+                score -= 5
+                penalties.append("surface streak (3+ same surface while alternatives exist): -5")
+        if candidate["tournament"] and previous_tournament:
+            alternatives = any(
+                item["tournament"] and item["tournament"] != candidate["tournament"]
+                for item in available
+            )
+            if candidate["tournament"] == previous_tournament and alternatives:
+                score -= 4
+                penalties.append("tournament streak (2+ same tournament while alternatives exist): -4")
+        if candidate["stroke"] and candidate["stroke"] == previous_stroke:
+            score -= 2
+            penalties.append("identical consecutive stroke tag: -2")
+        shared_angles = candidate["angles"] & previous_angles
+        if shared_angles:
+            score -= 2
+            penalties.append(f"identical consecutive angle tag ({', '.join(sorted(shared_angles))}): -2")
+        ranked.append({
+            "candidate": candidate,
+            "score": score,
+            "penalties": penalties,
+            "player_matches": player_matches,
+            "stroke_matches": stroke_matches,
+            "shared_tokens": shared,
+        })
+    ranked.sort(key=lambda item: (-item["score"], item["candidate"]["clip_id"], item["candidate"]["resolved_path"]))
+    if ranked and ranked[0]["score"] < 6:
+        player_alternatives = [item for item in ranked if item["player_matches"]]
+        fallback_alternatives = [
+            item for item in ranked
+            if set(FALLBACK_TAGS) & item["candidate"]["tags"]
+        ]
+        if player_alternatives:
+            selected = player_alternatives[0]
+            selected["penalties"].append("fallback preference: matching player clip selected for a low-scoring beat")
+            return [selected, *[item for item in ranked if item is not selected]]
+        if fallback_alternatives:
+            selected = fallback_alternatives[0]
+            selected["penalties"].append("fallback preference: tagged B-roll/reaction clip selected for a low-scoring beat")
+            return [selected, *[item for item in ranked if item is not selected]]
+        ranked[0]["penalties"].append("fallback: best available clip selected for a low-scoring beat")
+    return ranked
+
+
+def _empty_plan_row(index: int, text: str, reason: str) -> dict:
+    return {
+        "beat_index": index,
+        "beat_text": text,
+        "clip_id": None,
+        "resolved_path": None,
+        "player": None,
+        "stroke": None,
+        "tournament": None,
+        "surface": None,
+        "duration_sec": None,
+        "match_score": 0,
+        "penalties_applied": [reason],
+        "exists_on_disk": False,
+    }
+
+
+def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[dict],
+                       script_path: Path, media_root: Path, candidate_mode: str) -> dict:
+    sections = parse_script(script_text)
+    beats = [beat for section in sections for beat in split_beats(section.text) if beat.strip()]
+    if not beats:
+        raise ValueError("The script contains no non-empty beats.")
+    rows = []
+    history = []
+    for index, text in enumerate(beats, 1):
+        ranked = _rank_resolve_candidates(text, candidates, history) if candidates else []
+        if not ranked:
+            reason = (
+                "no usable catalog media candidates"
+                if not candidates
+                else "hard no-back-to-back rule leaves no alternative clip ID"
+            )
+            rows.append(_empty_plan_row(index, text.strip(), reason))
+            continue
+        choice = ranked[0]
+        candidate = choice["candidate"]
+        row = {
+            "beat_index": index,
+            "beat_text": text.strip(),
+            "clip_id": candidate["clip_id"],
+            "resolved_path": candidate["resolved_path"],
+            "player": candidate["player"],
+            "stroke": candidate["stroke"],
+            "tournament": candidate["tournament"],
+            "surface": candidate["surface"],
+            "duration_sec": candidate["duration_sec"],
+            "match_score": round(choice["score"], 3),
+            "penalties_applied": choice["penalties"],
+            "exists_on_disk": Path(candidate["resolved_path"]).is_file(),
+        }
+        rows.append(row)
+        history.append(candidate)
+    return {
+        "version": 1,
+        "source_script": str(script_path.expanduser()),
+        "media_root": str(media_root.expanduser().resolve()),
+        "selection_mode": candidate_mode,
+        "beats": rows,
+        "missing_candidates": missing,
+    }
+
+
+def _validate_plan_row(row, index: int) -> dict:
+    if not isinstance(row, dict) or set(row) != set(RESOLVE_PLAN_FIELDS):
+        raise ValueError(
+            f"Plan row {index} must be an object with exactly these fields: "
+            + ", ".join(RESOLVE_PLAN_FIELDS)
+        )
+    if isinstance(row["beat_index"], bool) or not isinstance(row["beat_index"], int) or row["beat_index"] < 1:
+        raise ValueError(f"Plan row {index} has an invalid beat_index.")
+    if not isinstance(row["beat_text"], str) or not row["beat_text"].strip():
+        raise ValueError(f"Plan row {index} has an empty beat_text.")
+    if not isinstance(row["clip_id"], str) or not row["clip_id"].strip():
+        raise ValueError(f"Plan row {index} has an invalid clip_id.")
+    if not isinstance(row["resolved_path"], str) or not row["resolved_path"].strip():
+        raise ValueError(f"Plan row {index} has an invalid resolved_path.")
+    if row["player"] is not None and not isinstance(row["player"], str):
+        raise ValueError(f"Plan row {index} has an invalid player.")
+    if row["stroke"] is not None and not isinstance(row["stroke"], str):
+        raise ValueError(f"Plan row {index} has an invalid stroke.")
+    if row["tournament"] is not None and not isinstance(row["tournament"], str):
+        raise ValueError(f"Plan row {index} has an invalid tournament.")
+    if row["surface"] is not None and not isinstance(row["surface"], str):
+        raise ValueError(f"Plan row {index} has an invalid surface.")
+    duration = row["duration_sec"]
+    if duration is not None and _valid_duration(duration) is None:
+        raise ValueError(f"Plan row {index} has an invalid duration_sec.")
+    score = row["match_score"]
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        raise ValueError(f"Plan row {index} has an invalid match_score.")
+    if not isinstance(row["penalties_applied"], list) or not all(
+        isinstance(item, str) for item in row["penalties_applied"]
+    ):
+        raise ValueError(f"Plan row {index} has invalid penalties_applied.")
+    if not isinstance(row["exists_on_disk"], bool):
+        raise ValueError(f"Plan row {index} has an invalid exists_on_disk.")
+    return row
+
+
+def load_approved_plan(plan_path: Path, media_root: Path) -> tuple[list[dict], list[str]]:
+    try:
+        plan = json.loads(plan_path.expanduser().read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError(f"Plan file does not exist: {plan_path}") from error
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read plan {plan_path}: {error}") from error
+    rows = plan.get("beats") if isinstance(plan, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{plan_path} must contain a non-empty 'beats' list.")
+    usable = []
+    warnings = []
+    for index, raw_row in enumerate(rows, 1):
+        row = _validate_plan_row(raw_row, index)
+        try:
+            path = _resolve_media_under_root(row["resolved_path"], media_root)
+        except (OSError, ValueError) as error:
+            warnings.append(f"skipping plan row {index} ({row['clip_id']}): {error}")
+            continue
+        if not path.is_file():
+            warnings.append(f"skipping plan row {index} ({row['clip_id']}): media file is missing: {path}")
+            continue
+        usable.append({"clip_id": row["clip_id"], "file_path": str(path)})
+    if not usable:
+        raise ValueError("The approved plan has no rows referencing existing media files.")
+    return usable, warnings
+
+
+def write_resolve_lua(rows: list[dict], lua_path: Path) -> None:
+    # Reuse the established Lua writer so Resolve setup and import behavior stay unchanged.
+    if __package__:
+        from .generate_resolve_timeline import render_lua
+    else:
+        from generate_resolve_timeline import render_lua
+    matches = [
+        {"clip": {"clip_id": row["clip_id"], "file_path": row["resolved_path"]}}
+        if "resolved_path" in row
+        else {"clip": row}
+        for row in rows
+    ]
+    lua_path = lua_path.expanduser()
+    lua_path.parent.mkdir(parents=True, exist_ok=True)
+    lua_path.write_text(render_lua(matches), encoding="utf-8")
+
+
+def _main_fcpxml(args, reviewer_provider=None) -> int:
+    if not args.audio_dir:
+        raise ValueError("--audio-dir is required for the legacy FCPXML workflow.")
+    plan, sections = create_plan(args, reviewer_provider=reviewer_provider)
+    xml = build_fcpxml(
+        plan["beats"], sections, plan["total_frames"], args.fps, args.include_audio
+    )
+    shot_list = write_shot_list(plan["beats"], plan["review"], args.fps)
+    for path in (Path(args.output_fcpxml), Path(args.output_shotlist), Path(args.draft_json)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text(Path(args.output_fcpxml), xml)
+    _write_text(Path(args.output_shotlist), shot_list)
+    _write_text(Path(args.draft_json), json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+    print(
+        f"Wrote {len(plan['beats'])} beat(s), {plan['total_frames']} frame(s) "
+        f"({plan['duration_sec']:.3f}s) to {args.output_fcpxml}"
+    )
+    return 0
+
+
 def main(argv=None, reviewer_provider=None) -> int:
     try:
         args = parse_args(argv)
-        plan, sections = create_plan(args, reviewer_provider=reviewer_provider)
-        xml = build_fcpxml(
-            plan["beats"], sections, plan["total_frames"], args.fps, args.include_audio
+        if args.from_plan:
+            plan_input = Path(args.from_plan).expanduser()
+            lua_output = Path(args.lua_out).expanduser()
+            if plan_input.resolve() == lua_output.resolve():
+                raise ValueError("--from-plan and --lua-out must be different files.")
+            rows, warnings = load_approved_plan(Path(args.from_plan), Path(args.media_root))
+            for warning in warnings:
+                print(f"warning: {warning}", file=sys.stderr)
+            write_resolve_lua(
+                [{"clip_id": row["clip_id"], "resolved_path": row["file_path"]} for row in rows],
+                Path(args.lua_out),
+            )
+            print(f"Wrote Lua timeline with {len(rows)} existing plan clip(s) to {Path(args.lua_out).expanduser()}")
+            return 0
+        if args.audio_dir:
+            return _main_fcpxml(args, reviewer_provider=reviewer_provider)
+
+        script_path = Path(args.script).expanduser()
+        try:
+            script_text = script_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise ValueError(f"Could not read script {script_path}: {error}") from error
+        candidates, missing = load_resolve_candidates(
+            Path(args.catalog), Path(args.media_root), args.candidate_mode
         )
-        shot_list = write_shot_list(plan["beats"], plan["review"], args.fps)
-        for path in (Path(args.output_fcpxml), Path(args.output_shotlist), Path(args.draft_json)):
-            path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text(Path(args.output_fcpxml), xml)
-        _write_text(Path(args.output_shotlist), shot_list)
-        _write_text(Path(args.draft_json), json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+        plan = build_resolve_plan(
+            script_text, candidates, missing, script_path, Path(args.media_root), args.candidate_mode
+        )
+        plan_path = Path(args.plan_out).expanduser()
+        lua_path = Path(args.lua_out).expanduser()
+        if plan_path.resolve() == lua_path.resolve():
+            raise ValueError("--plan-out and --lua-out must be different files.")
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for candidate in missing:
+            print(
+                f"warning: missing/unusable candidate {candidate['clip_id']}: {candidate['reason']}",
+                file=sys.stderr,
+            )
+        unresolved = [row for row in plan["beats"] if not row["exists_on_disk"]]
+        if unresolved:
+            raise ValueError(
+                f"Wrote QA plan to {plan_path}, but {len(unresolved)} beat(s) have no usable selection; "
+                "no Lua was written."
+            )
+        write_resolve_lua(plan["beats"], lua_path)
         print(
-            f"Wrote {len(plan['beats'])} beat(s), {plan['total_frames']} frame(s) "
-            f"({plan['duration_sec']:.3f}s) to {args.output_fcpxml}"
+            f"Wrote QA plan for {len(plan['beats'])} beat(s) to {plan_path} before "
+            f"writing Resolve Lua to {Path(args.lua_out).expanduser()}"
         )
         return 0
     except (OSError, RuntimeError, ValueError) as error:
