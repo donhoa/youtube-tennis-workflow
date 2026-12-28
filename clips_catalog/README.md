@@ -32,6 +32,8 @@ python clips_catalog/tag_clips.py --library-dir /path/to/tennis-library
 
 The default model is `gemini-3.5-flash-lite`; use `--model` only when you want to select a different model. The default pause between clips is 1.5 seconds (`--pause`), and transient 429/RESOURCE_EXHAUSTED, 5xx, and timeout errors are retried up to six times (`--max-retries`) with capped exponential backoff and jitter. Each successful clip is checkpointed to `catalog.json`. Gemini temporary uploads are deleted after each clip.
 
+Tagging runs in batches: `--batch-size N` (default **50**, `0` = no limit) tags at most N clips per run, in sorted filename order, then runs the normal duration fill and `metadata.csv` sync and prints how many clips were processed and how many remain in `01_Unprocessed/`. Rerun the same command for the next batch. **Behavior change:** earlier versions processed every clip in one run; pass `--batch-size 0` to restore that. A clip that fails (after retries) aborts the run with an error and stays in `01_Unprocessed/`; it is not skipped, so a rerun hits it first and fails loudly again until it is fixed or removed. `--sync-only` ignores `--batch-size`.
+
 For a first run, put about 50 representative clips in `01_Unprocessed/` as a pilot. Inspect the resulting tags and edit `catalog.json` if needed. Then run:
 
 ```bash
