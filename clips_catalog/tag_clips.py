@@ -215,6 +215,9 @@ confidence low when important details are uncertain. Do not add fields outside t
 """
 
 
+DEFAULT_BATCH_SIZE = 50
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Catalog raw tennis clips with Gemini and export DaVinci Resolve metadata."
@@ -234,6 +237,15 @@ def parse_args() -> argparse.Namespace:
         help="Retries after transient Gemini errors (default: 6).",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=(
+            f"Maximum clips to tag per run (default: {DEFAULT_BATCH_SIZE}; 0 = no limit). "
+            "Ignored by --sync-only."
+        ),
+    )
+    parser.add_argument(
         "--sync-only",
         action="store_true",
         help="Skip Gemini and regenerate metadata.csv from catalog.json.",
@@ -248,6 +260,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--pause must be zero or greater")
     if args.max_retries < 0:
         parser.error("--max-retries must be zero or greater")
+    if args.batch_size < 0:
+        parser.error("--batch-size must be zero or greater")
     return args
 
 
@@ -617,7 +631,9 @@ def process_library(
     pause: float,
     max_retries: int,
     force_durations: bool = False,
+    batch_size: int = 0,
 ) -> None:
+    """Tag clips from 01_Unprocessed; batch_size 0 means no limit."""
     unprocessed_dir = library_dir / "01_Unprocessed"
     cataloged_dir = library_dir / "02_Cataloged"
     unprocessed_dir.mkdir(parents=True, exist_ok=True)
@@ -640,6 +656,11 @@ def process_library(
         return
 
     client = create_client()
+
+    total_unprocessed = len(video_files)
+    if batch_size:
+        video_files = video_files[:batch_size]
+        print(f"Batch size {batch_size}: tagging {len(video_files)} of {total_unprocessed} clips.")
 
     for index, clip_path in enumerate(video_files, start=1):
         print(f"[{index}/{len(video_files)}] Analyzing {clip_path.name}...", flush=True)
@@ -686,6 +707,13 @@ def process_library(
         atomic_write_json(catalog_path, catalog)
     export_metadata(catalog, csv_path)
 
+    remaining = total_unprocessed - len(video_files)
+    print(f"Processed this run: {len(video_files)}. Remaining in 01_Unprocessed: {remaining}.")
+    if remaining:
+        print("Rerun the same command to tag the next batch.")
+    else:
+        print("All clips are tagged.")
+
 
 def main() -> None:
     args = parse_args()
@@ -722,6 +750,7 @@ def main() -> None:
         args.pause,
         args.max_retries,
         force_durations=args.force_durations,
+        batch_size=args.batch_size,
     )
 
 

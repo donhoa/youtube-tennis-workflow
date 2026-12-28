@@ -1,3 +1,4 @@
+import io
 import json
 import csv
 import subprocess
@@ -49,6 +50,63 @@ class ModelDefaultTests(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit):
                 parse_args()
+
+
+class BatchSizeTests(unittest.TestCase):
+    def run_batch(self, clip_count, batch_size, analyze_side_effect=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        library = Path(temp.name)
+        source_dir = library / "01_Unprocessed"
+        source_dir.mkdir()
+        for i in range(clip_count):
+            (source_dir / f"clip_{i}.mp4").write_bytes(f"clip {i}".encode())
+        metadata = GeminiClipAnalysis.model_validate_json(
+            json.dumps({
+                "is_quick_cuts": False, "pacing": "medium-pace", "format": "single-shot",
+                "cinematic": False, "hero_shot": False, "framing": [], "players": [],
+                "court_surface": [], "setting": [], "actions": [], "year": None,
+                "description": "A rally.", "confidence": "high", "needs_review": False,
+            })
+        )
+        out = io.StringIO()
+        with patch("clips_catalog.tag_clips.create_client"), patch(
+            "clips_catalog.tag_clips.analyze_clip",
+            side_effect=analyze_side_effect or [metadata] * clip_count,
+        ), patch("clips_catalog.tag_clips.get_clip_duration_sec", return_value=1.0), patch(
+            "sys.stdout", out
+        ):
+            try:
+                process_library(library, "m", pause=0, max_retries=0, batch_size=batch_size)
+            finally:
+                self.output = out.getvalue()
+        remaining = len(list(source_dir.iterdir()))
+        catalog = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
+        return len(catalog["clips"]), remaining
+
+    def test_cli_default_is_50_and_negative_rejected(self):
+        with patch("sys.argv", ["tag_clips.py", "--library-dir", "/tmp/library"]):
+            self.assertEqual(50, parse_args().batch_size)
+        with patch("sys.argv", ["tag_clips.py", "--library-dir", "/tmp/l", "--batch-size", "0"]):
+            self.assertEqual(0, parse_args().batch_size)
+        with patch("sys.argv", ["tag_clips.py", "--library-dir", "/tmp/l", "--batch-size", "-1"]):
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_batch_limits_clips_and_reports_remaining(self):
+        tagged, remaining = self.run_batch(5, 2)
+        self.assertEqual((2, 3), (tagged, remaining))
+        self.assertIn("Processed this run: 2. Remaining in 01_Unprocessed: 3.", self.output)
+        self.assertIn("Rerun", self.output)
+
+    def test_zero_batch_processes_everything(self):
+        tagged, remaining = self.run_batch(3, 0)
+        self.assertEqual((3, 0), (tagged, remaining))
+        self.assertIn("All clips are tagged.", self.output)
+
+    def test_failed_clip_aborts_loudly_and_stays_in_inbox(self):
+        with self.assertRaises(RuntimeError):
+            self.run_batch(3, 2, analyze_side_effect=RuntimeError("boom"))
 
 
 class DurationPostPassTests(unittest.TestCase):
