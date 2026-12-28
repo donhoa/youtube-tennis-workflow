@@ -61,6 +61,20 @@ invalid media leave unavailable durations blank in the CSV without stopping the 
 checkpointed when a duration changes. `metadata.csv` uses the headers `Clip Name`, `Keywords`, `Description`,
 `Duration (s)`, and `Year`.
 
+## Reviewing `_unassigned` clips
+
+```bash
+python clips_catalog/assign_clips.py --library-dir <library> [--no-open]
+```
+
+Steps through catalog clips in `02_Cataloged/_unassigned/` that are not yet `reviewed`, opening each with macOS `open` (skip with `--no-open`). Per clip, enter one of:
+
+- **Player names**, comma-separated (`sinner, alcaraz`). Known last names expand via `PLAYER_ALIASES` plus learned aliases in `clips_catalog/player_aliases.json`; an unknown player must be typed in full (`brandon nakashima`) and you are asked whether to remember the last name. The description is rewritten locally to name the players, the file moves to `02_Cataloged/<first-player>/`, keywords are rebuilt, and `reviewed` is set.
+- **`g`**: generic content. Pick one or more of `stadium`, `crowd`, `empty-court`, `trophy-ceremony`, `other` (names or numbers). Stored as `content_tags` and emitted as plain keywords (also preserved by `--sync-only`); the file stays in `_unassigned/` and `reviewed` is set.
+- **`s`** skip (shown again next run), **`u`** undo the last assignment only, **`q`** save and quit.
+
+`catalog.json` is backed up (`catalog.json.bak-<timestamp>`) at the start of each run and written atomically after every clip. On exit, missing durations are filled and `metadata.csv` is rebuilt. Optional record fields `content_tags` and `reviewed` are only used by this tool and `--sync-only` keyword rebuilding.
+
 ## DaVinci Resolve
 
 Import the generated CSV with **File > Import Metadata TO > Media Pool**. Import the clips from `02_Cataloged/` into the Media Pool, then select the matching folder or clips for the metadata import. Keywords are comma-separated in the CSV cell.

@@ -551,6 +551,10 @@ def rebuild_keywords_from_record(rec: dict) -> List[str]:
         if isinstance(values, list):
             keywords.extend(value for item in values if (value := enum_value(item)))
 
+    content_tags = rec.get("content_tags")
+    if isinstance(content_tags, list):
+        keywords.extend(tag for tag in content_tags if isinstance(tag, str) and tag)
+
     return list(dict.fromkeys(keywords))
 
 
