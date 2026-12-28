@@ -19,6 +19,7 @@ from clips_catalog.tag_clips import (
     gemini_response_schema,
     main,
     normalize_player_slug,
+    parse_analysis,
     parse_args,
     populate_clip_durations,
     process_library,
@@ -83,6 +84,19 @@ class BatchSizeTests(unittest.TestCase):
         remaining = len(list(source_dir.iterdir()))
         catalog = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
         return len(catalog["clips"]), remaining
+
+    def test_validation_failure_skips_clip_without_aborting_batch(self):
+        bad = ValidationError.from_exception_data("GeminiClipAnalysis", [])
+        good = GeminiClipAnalysis.model_validate_json(json.dumps({
+            "is_quick_cuts": False, "pacing": "medium-pace", "format": "single-shot",
+            "cinematic": False, "hero_shot": False, "framing": [], "players": [],
+            "court_surface": [], "setting": [], "actions": [], "year": None,
+            "description": "A rally.", "confidence": "high", "needs_review": False,
+        }))
+        tagged, remaining = self.run_batch(3, 0, analyze_side_effect=[good, bad, good])
+        self.assertEqual((2, 1), (tagged, remaining))
+        self.assertIn("Processed this run: 2. Remaining in 01_Unprocessed: 1.", self.output)
+        self.assertIn("clip_1.mp4", self.output)
 
     def test_cli_default_is_50_and_negative_rejected(self):
         with patch("sys.argv", ["tag_clips.py", "--library-dir", "/tmp/library"]):
@@ -628,3 +642,27 @@ class GrandSlamAndKeywordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParseAnalysisTests(unittest.TestCase):
+    def data(self, **overrides):
+        base = {
+            "is_quick_cuts": False, "pacing": "medium-pace", "format": "single-shot",
+            "cinematic": False, "hero_shot": False, "framing": [], "players": [],
+            "court_surface": [], "setting": [], "actions": ["shot-return"], "year": None,
+            "description": "A player stretches wide.", "confidence": "high", "needs_review": False,
+        }
+        base.update(overrides)
+        return base
+
+    def test_missing_return_of_serve_is_repaired(self):
+        result = parse_analysis(self.data())
+        self.assertEqual("Return of serve: A player stretches wide.", result.description)
+
+    def test_existing_phrase_is_untouched(self):
+        text = "A player hits a return of serve."
+        self.assertEqual(text, parse_analysis(self.data(description=text)).description)
+
+    def test_other_validation_errors_still_raise(self):
+        with self.assertRaises(ValidationError):
+            parse_analysis(self.data(description="One. Two. Three. return of serve."))

@@ -16,7 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 MODEL = "gemini-3.5-flash-lite"
@@ -177,6 +177,18 @@ ClipMetadata = GeminiClipAnalysis
 def normalize_player_slug(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
     return PLAYER_ALIASES.get(slug, slug)
+
+
+def parse_analysis(data: dict) -> GeminiClipAnalysis:
+    """Validate Gemini output, repairing a description that omits the required 'return of serve'."""
+    if (
+        isinstance(data, dict)
+        and isinstance(data.get("description"), str)
+        and "shot-return" in (data.get("actions") or [])
+        and "return of serve" not in data["description"].lower()
+    ):
+        data = {**data, "description": f"Return of serve: {data['description'].strip()}"}
+    return GeminiClipAnalysis.model_validate_json(json.dumps(data))
 
 
 def gemini_response_schema() -> dict:
@@ -421,10 +433,13 @@ def analyze_clip(client, clip_path: Path, model: str, max_retries: int) -> Gemin
             parsed = response.parsed
             if isinstance(parsed, GeminiClipAnalysis):
                 return parsed
-            return GeminiClipAnalysis.model_validate_json(json.dumps(parsed))
+            return parse_analysis(parsed)
         if not getattr(response, "text", None):
             raise RuntimeError(f"Gemini returned no structured response for {clip_path.name}.")
-        return GeminiClipAnalysis.model_validate_json(response.text)
+        try:
+            return parse_analysis(json.loads(response.text))
+        except json.JSONDecodeError:
+            return GeminiClipAnalysis.model_validate_json(response.text)
     finally:
         try:
             call_with_retry(
@@ -666,11 +681,17 @@ def process_library(
         video_files = video_files[:batch_size]
         print(f"Batch size {batch_size}: tagging {len(video_files)} of {total_unprocessed} clips.")
 
+    failed: list[str] = []
     for index, clip_path in enumerate(video_files, start=1):
         print(f"[{index}/{len(video_files)}] Analyzing {clip_path.name}...", flush=True)
         file_hash = sha256_file(clip_path)
 
-        metadata = analyze_clip(client, clip_path, model, max_retries)
+        try:
+            metadata = analyze_clip(client, clip_path, model, max_retries)
+        except ValidationError as error:
+            failed.append(clip_path.name)
+            print(f"Skipping {clip_path.name}: Gemini output failed validation: {error}", flush=True)
+            continue
         metadata = metadata.model_copy(
             update={"players": [normalize_player_slug(player) for player in metadata.players]}
         )
@@ -711,8 +732,10 @@ def process_library(
         atomic_write_json(catalog_path, catalog)
     export_metadata(catalog, csv_path)
 
-    remaining = total_unprocessed - len(video_files)
-    print(f"Processed this run: {len(video_files)}. Remaining in 01_Unprocessed: {remaining}.")
+    if failed:
+        print(f"Failed validation (left in 01_Unprocessed, rerun to retry): {', '.join(failed)}")
+    remaining = total_unprocessed - len(video_files) + len(failed)
+    print(f"Processed this run: {len(video_files) - len(failed)}. Remaining in 01_Unprocessed: {remaining}.")
     if remaining:
         print("Rerun the same command to tag the next batch.")
     else:

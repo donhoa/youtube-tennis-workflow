@@ -207,6 +207,8 @@ class Reviewer:
         if not isinstance(metadata, dict):
             raise ValueError(f"{rec.get('clip_id')} has no metadata object.")
         description = rewrite_description(str(metadata.get("description", "")), names)
+        if "shot-return" in (metadata.get("actions") or []) and "return of serve" not in description.lower():
+            description = f"Return of serve: {description}"
 
         source = self.library_dir / rec["relative_path"]
         destination = self.library_dir / "02_Cataloged" / slugs[0] / rec["clip_name"]

@@ -134,6 +134,16 @@ class ReviewTests(Base):
         self.assertIn("player-jannik-sinner", rec["keywords"])
         self.assertTrue(rec["reviewed"])
 
+    def test_shot_return_description_keeps_return_of_serve(self):
+        rec = self.record()
+        rec["metadata"] = payload(actions=["shot-return"], description="A player stretches wide.")
+        self.write_catalog([rec])
+        reviewer = self.reviewer()
+        reviewer.apply_players(reviewer.candidates()[0], ["jannik-sinner"])
+        description = self.read_catalog()[0]["metadata"]["description"]
+        self.assertIn("return of serve", description.lower())
+        self.assertIn("Jannik Sinner", description)
+
     def test_top_level_copies_kept_in_sync(self):
         self.write_catalog([self.record(players=[])])
         reviewer = self.reviewer()
