@@ -209,13 +209,52 @@ class ReviewTests(Base):
         stats = review_library(
             self.library, self.store, lambda _: next(answers), lambda _: None, open_clips=False
         )
-        self.assertEqual({"players": 0, "generic": 1, "skipped": 0}, stats)
+        self.assertEqual({"players": 0, "generic": 1, "trashed": 0, "skipped": 0}, stats)
         rec = self.read_catalog()[0]
         self.assertEqual(["stadium", "crowd"], rec["content_tags"])
         self.assertTrue(list(self.library.glob("catalog.json.bak-*")))
         with (self.library / "metadata.csv").open(encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f))
         self.assertIn("stadium", rows[0]["Keywords"])
+
+    def test_discard_moves_to_trash_flags_record_and_undo_restores(self):
+        reviewer = self.reviewer()
+        reviewer.last = reviewer.apply_discard(reviewer.candidates()[0])
+        rec = self.read_catalog()[0]
+        self.assertTrue(rec["discarded"])
+        self.assertEqual(f"_trash/{CLIP}", rec["relative_path"])
+        self.assertEqual(b"video", (self.library / "_trash" / CLIP).read_bytes())
+        self.assertFalse((self.library / f"02_Cataloged/_unassigned/{CLIP}").exists())
+        self.assertEqual([], Reviewer(self.library, self.store, input, print, False).candidates())
+        self.assertTrue(reviewer.undo())
+        self.assertEqual(self.record(), self.read_catalog()[0])
+        self.assertTrue((self.library / f"02_Cataloged/_unassigned/{CLIP}").is_file())
+        self.assertFalse((self.library / "_trash").exists())
+
+    def test_discard_never_overwrites_trash_file(self):
+        (self.library / "_trash").mkdir()
+        (self.library / "_trash" / CLIP).write_bytes(b"older")
+        reviewer = self.reviewer()
+        with self.assertRaises(FileExistsError):
+            reviewer.apply_discard(reviewer.candidates()[0])
+        self.assertEqual(b"older", (self.library / "_trash" / CLIP).read_bytes())
+        self.assertEqual(self.record(), self.read_catalog()[0])
+
+    def test_trashed_clips_excluded_from_metadata_csv_and_sync_only(self):
+        keep = self.record(clip_id="TEN-000002", clip_name="TEN-000002_k.mp4",
+                           relative_path="02_Cataloged/_unassigned/TEN-000002_k.mp4")
+        (self.library / keep["relative_path"]).write_bytes(b"k")
+        self.write_catalog([self.record(), keep])
+        answers = iter(["x", "q"])
+        review_library(self.library, self.store, lambda _: next(answers), lambda _: None, False)
+        with (self.library / "metadata.csv").open(encoding="utf-8", newline="") as f:
+            names = [row["Clip Name"] for row in csv.DictReader(f)]
+        self.assertEqual(["TEN-000002_k.mp4"], names)
+        with patch("sys.argv", ["tag_clips.py", "--library-dir", str(self.library), "--sync-only"]):
+            main()
+        with (self.library / "metadata.csv").open(encoding="utf-8", newline="") as f:
+            self.assertEqual(["TEN-000002_k.mp4"], [r["Clip Name"] for r in csv.DictReader(f)])
+        self.assertTrue(self.read_catalog()[0]["discarded"])
 
     def test_sync_only_preserves_content_tags_keywords(self):
         self.write_catalog([self.record(content_tags=["stadium"], reviewed=True)])

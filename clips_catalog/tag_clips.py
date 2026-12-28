@@ -335,6 +335,8 @@ def populate_clip_durations(catalog: dict, library_dir: Path, force: bool = Fals
     for rec in catalog["clips"]:
         if not isinstance(rec, dict):
             raise ValueError("Every catalog entry must be a JSON object.")
+        if rec.get("discarded") is True:
+            continue
         if not force and is_valid_duration(rec.get("duration_sec")):
             continue
         relative_path = rec.get("relative_path")
@@ -582,6 +584,8 @@ def export_metadata(catalog: dict, csv_path: Path) -> None:
     for entry in catalog["clips"]:
         if not isinstance(entry, dict):
             raise ValueError("Every catalog entry must be a JSON object.")
+        if entry.get("discarded") is True:
+            continue
         metadata = metadata_for(entry)
         clip_name = entry.get("clip_name")
         if not isinstance(clip_name, str) or not clip_name:

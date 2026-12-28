@@ -41,7 +41,8 @@ except ImportError:  # run as a script: python clips_catalog/assign_clips.py
     )
 
 CONTENT_TAGS = ["stadium", "crowd", "empty-court", "trophy-ceremony", "other"]
-COMMANDS = {"g", "s", "u", "q"}
+COMMANDS = {"g", "s", "u", "q", "x"}
+TRASH_DIR = "_trash"
 UNASSIGNED = "_unassigned"
 ALIASES_PATH = Path(__file__).with_name("player_aliases.json")
 DEFAULT_DISPLAY_NAMES = {"alex-de-minaur": "Alex de Minaur"}
@@ -163,7 +164,8 @@ def _remove_dir_if_empty(directory: Optional[Path]) -> None:
 class Assignment:
     """One applied change, kept so it can be undone."""
 
-    def __init__(self, rec, previous, moved_from=None, moved_to=None, created_dir=None):
+    def __init__(self, rec, previous, moved_from=None, moved_to=None, created_dir=None, kind="players"):
+        self.kind = kind
         self.rec = rec
         self.previous = previous
         self.moved_from = moved_from
@@ -192,7 +194,7 @@ class Reviewer:
             if not isinstance(relative, str):
                 continue
             parts = Path(relative).parts
-            if len(parts) < 3 or parts[:2] != ("02_Cataloged", UNASSIGNED) or rec.get("reviewed") is True:
+            if len(parts) < 3 or parts[:2] != ("02_Cataloged", UNASSIGNED) or rec.get("reviewed") is True or rec.get("discarded") is True:
                 continue
             if not (self.library_dir / relative).is_file():
                 self.out(f"Warning: skipping {rec.get('clip_id', '?')}: file not found at {relative}")
@@ -242,12 +244,34 @@ class Reviewer:
         self._save_or_rollback(assignment)
         return assignment
 
+    def apply_discard(self, rec: dict) -> Assignment:
+        """Move the clip to <library>/_trash/ and flag the record; nothing is ever deleted."""
+        previous = copy.deepcopy(rec)
+        source = self.library_dir / rec["relative_path"]
+        destination = self.library_dir / TRASH_DIR / rec["clip_name"]
+        if destination.exists():
+            raise FileExistsError(f"Refusing to overwrite existing clip: {destination}")
+        rec["discarded"] = True
+        rec["reviewed"] = True
+        rec["relative_path"] = destination.relative_to(self.library_dir).as_posix()
+        created_dir = None if destination.parent.exists() else destination.parent
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(destination))
+        except Exception:
+            _restore(rec, previous)
+            _remove_dir_if_empty(created_dir)
+            raise
+        assignment = Assignment(rec, previous, source, destination, created_dir, kind="trashed")
+        self._save_or_rollback(assignment)
+        return assignment
+
     def apply_generic(self, rec: dict, tags: list[str]) -> Assignment:
         previous = copy.deepcopy(rec)
         rec["content_tags"] = list(tags)
         rec["reviewed"] = True
         rec["keywords"] = rebuild_keywords_from_record(rec)
-        assignment = Assignment(rec, previous)
+        assignment = Assignment(rec, previous, kind="generic")
         self._save_or_rollback(assignment)
         return assignment
 
@@ -316,7 +340,7 @@ class Reviewer:
                 self.out(f"  (could not open clip: {error})")
 
     def run(self) -> dict:
-        stats = {"players": 0, "generic": 0, "skipped": 0}
+        stats = {"players": 0, "generic": 0, "trashed": 0, "skipped": 0}
         queue = self.candidates()
         total = len(queue)
         if not total:
@@ -334,13 +358,13 @@ class Reviewer:
                     break
                 previous = self.last
                 if self.undo():
-                    stats["players" if previous.moved_to is not None else "generic"] -= 1
+                    stats[previous.kind] -= 1
                     index = queue.index(previous.rec)
                 continue
             rec = queue[index]
             self.show(rec, index + 1, total)
             try:
-                raw = self.input("players / g=generic / s=skip / u=undo / q=quit > ").strip()
+                raw = self.input("players / g=generic / x=trash / s=skip / u=undo / q=quit > ").strip()
             except EOFError:
                 break
             command = raw.lower()
@@ -354,11 +378,14 @@ class Reviewer:
             if command == "u":
                 previous = self.last
                 if self.undo() and previous is not None:
-                    stats["players" if previous.moved_to is not None else "generic"] -= 1
+                    stats[previous.kind] -= 1
                     index = queue.index(previous.rec) if previous.rec in queue else index
                 continue
             try:
-                if command == "g":
+                if command == "x":
+                    self.last = self.apply_discard(rec)
+                    stats["trashed"] += 1
+                elif command == "g":
                     tags = self.prompt_generic_tags()
                     if tags is None:
                         continue
@@ -407,6 +434,7 @@ def review_library(
         export_metadata(reviewer.catalog, library_dir / "metadata.csv")
     out(
         f"\nDone: {stats['players']} assigned to players, {stats['generic']} tagged generic, "
+        f"{stats['trashed']} moved to {TRASH_DIR}, "
         f"{stats['skipped']} skipped. metadata.csv updated."
     )
     return stats
