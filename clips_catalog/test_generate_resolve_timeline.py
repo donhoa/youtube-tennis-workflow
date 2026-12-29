@@ -235,5 +235,18 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
             self.assertIn("Catalog file does not exist", str(stderr.write.call_args_list))
 
 
+class PlaceholderLuaTests(unittest.TestCase):
+    def test_placeholder_entry_renders_marker_not_clip(self):
+        lua = render_lua([
+            {"clip": {"clip_id": "TEN-000001", "file_path": "/media/a.mp4"}},
+            {"placeholder": {"kind": "injury", "reason": "sidelined",
+                             "beat_index": 2, "beat_text": "He was sidelined.",
+                             "target_duration_sec": 2.5}},
+        ])
+        self.assertIn('placeholder = "injury"', lua)
+        self.assertIn("PLACEHOLDER", lua)
+        self.assertIn("He was sidelined.", lua)
+
+
 if __name__ == "__main__":
     unittest.main()

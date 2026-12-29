@@ -272,10 +272,17 @@ class ReviewPlanTests(unittest.TestCase):
         def hook(payload, model):
             seen.append(payload)
             beats = payload["target_section"]["beats"]
-            return {"section_id": payload["target_section"]["section_id"], "beats": [
-                {"beat_index": beat["beat_index"], "clip_id": beat["candidate_clip_ids"][-1]}
-                for beat in beats
-            ]}
+            chosen, previous = [], None
+            for beat in beats:
+                # Lowest-ranked shortlisted clip that is not an adjacent repeat;
+                # subject inheritance can give consecutive beats the same tail.
+                clip_id = next(
+                    candidate for candidate in reversed(beat["candidate_clip_ids"])
+                    if candidate != previous
+                )
+                chosen.append({"beat_index": beat["beat_index"], "clip_id": clip_id})
+                previous = clip_id
+            return {"section_id": payload["target_section"]["section_id"], "beats": chosen}
 
         plan, _ = self.world.review(hook, plan, candidates)
         self.assertEqual(2, len(seen))
@@ -437,6 +444,56 @@ class ReviewPlanTests(unittest.TestCase):
         plan, _ = self.world.review(lambda p, m: proposal_for(p, mapping), plan, candidates)
         self.assertEqual("not_found", plan["ai_review"]["rules_file"])
         self.assertEqual("applied", plan["ai_review"]["status"])
+
+
+class PlaceholderReviewTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.world = World(Path(self._temp.name))
+
+    def test_ai_placeholder_response_is_accepted(self):
+        def hook(payload, model):
+            beats = payload["target_section"]["beats"]
+            return {"section_id": payload["target_section"]["section_id"], "beats": [
+                {"beat_index": beats[0]["beat_index"],
+                 "clip_id": beats[0]["candidate_clip_ids"][0], "rationale": "ok"},
+                {"beat_index": beats[1]["beat_index"], "placeholder": "chart",
+                 "rationale": "graphic is the visual"},
+            ], "rules_report": []}
+
+        plan, _ = self.world.review(hook)
+        self.assertEqual("ai_applied", plan["ai_review"]["sections"][0]["status"])
+        row = plan["beats"][1]
+        self.assertEqual("chart", row["placeholder"])
+        self.assertIsNone(row["clip_id"])
+        self.assertEqual(set(row), set(RESOLVE_PLAN_FIELDS))
+
+    def test_bad_placeholder_kind_is_rejected(self):
+        def hook(payload, model):
+            beats = payload["target_section"]["beats"]
+            return {"section_id": payload["target_section"]["section_id"], "beats": [
+                {"beat_index": beats[0]["beat_index"], "placeholder": "banana"},
+                {"beat_index": beats[1]["beat_index"],
+                 "clip_id": beats[1]["candidate_clip_ids"][0]},
+            ]}
+
+        plan, _ = self.world.review(hook)
+        self.assertEqual("bad_placeholder", plan["ai_review"]["sections"][0]["fallback_reason"])
+
+    def test_ai_failure_preserves_deterministic_placeholder(self):
+        plan, candidates = self.world.build()
+        plan["beats"][1].update(
+            clip_id=None, resolved_path=None, exists_on_disk=False,
+            placeholder="chart", placeholder_reason="chart beat",
+        )
+
+        def failing(payload, model):
+            raise ai.AiReviewError("no key", "missing_credentials")
+
+        plan, _ = self.world.review(failing, plan, candidates)
+        self.assertEqual("chart", plan["beats"][1]["placeholder"])
+        self.assertIsNone(plan["beats"][1]["clip_id"])
 
 
 if __name__ == "__main__":

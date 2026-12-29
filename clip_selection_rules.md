@@ -8,11 +8,14 @@ Long-form only.
 
 ## Empty slots are editorial instructions
 
-Some rules below say to leave a beat's footage slot empty. Today that is an instruction to the
-editor, handled as a manual edit: the current AI review always expects a clip ID, and pipeline
-support for intentional gaps has been deferred. For such a beat, place the least intrusive
-available clip of the section's main player as an explicit placeholder to clear or replace by
-hand; do not spend a distinctive or scarce clip on a slot that will be emptied.
+Some rules below say to leave a beat's footage slot empty. The pipeline supports this as a
+first-class placeholder row (`placeholder` kind plus `placeholder_reason`, with `clip_id` and
+`resolved_path` null): deterministic matching proposes placeholders for chart/graphic,
+injury/absence, blind-test-hook, historical-benchmark (no catalog footage), and named-match
+(no footage from that tournament) beats, and the AI review may confirm a placeholder or
+propose one instead of a clip ID. Unfilled placeholders appear as gap markers in the Resolve
+Lua and FCPXML outputs, never as substituted clips; fill one by editing its `clip_id` and
+`resolved_path` in the QA plan.
 
 ## Who is on screen
 

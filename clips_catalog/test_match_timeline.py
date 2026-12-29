@@ -30,8 +30,11 @@ from clips_catalog.match_timeline import (
     parse_script,
     parse_args,
     probe_duration_sec,
+    SubjectTracker,
     _intent_adjustment,
     _rank_resolve_candidates,
+    detect_placeholder,
+    write_resolve_lua,
     score_candidates,
     split_beats,
 )
@@ -1120,6 +1123,97 @@ class AiReviewFlowTests(unittest.TestCase):
             outputs.append(lua.read_text(encoding="utf-8"))
         self.assertEqual(outputs[0], outputs[1])
         self.assertNotIn("SENTINEL", outputs[0])
+
+
+class PlaceholderAndSubjectTests(unittest.TestCase):
+    def test_placeholder_detection_kinds_and_conservative_none(self):
+        players = {"jannik-sinner"}
+        self.assertEqual("chart", detect_placeholder("Look at this chart.", players, set())[0])
+        self.assertEqual("injury", detect_placeholder("He was sidelined with a wrist injury.", players, set())[0])
+        self.assertEqual("blind_hook", detect_placeholder(
+            "Player A has seven Grand Slams.", players, set(), is_first_beat=True)[0])
+        self.assertIsNone(detect_placeholder("Player A has seven Grand Slams.", players, set()))
+        self.assertEqual("historical", detect_placeholder(
+            "Agassi did it in 1999.", players, set())[0])
+        self.assertIsNone(detect_placeholder("Sinner did it in 1999.", players, set()))
+        self.assertEqual("named_match", detect_placeholder(
+            "That Wimbledon final turned on one point.", players, set())[0])
+        self.assertIsNone(detect_placeholder(
+            "That Wimbledon final turned on one point.", players, {"slam-wimbledon"}))
+        # Aggregate stats without chart language stay matched (rule 4).
+        self.assertIsNone(detect_placeholder("He is winning 90% of his service games.", players, set()))
+
+    def test_plan_placeholder_rows_subjects_and_lua_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = World(root)
+            script = (
+                "# Fritz\nTaylor Fritz is relentless. His serve is carrying him. "
+                "Look at this chart of hold percentage. He was sidelined with an injury.\n"
+            )
+            candidates, missing = load_resolve_candidates(world.catalog, world.media_root, "all")
+            plan = build_resolve_plan(script, candidates, missing, world.script_path, world.media_root, "all")
+            rows = plan["beats"]
+            self.assertEqual("taylor-fritz", rows[1]["intended_subject"])
+            self.assertEqual("chart", rows[2]["placeholder"])
+            self.assertIsNone(rows[2]["clip_id"])
+            self.assertEqual("injury", rows[3]["placeholder"])
+            self.assertTrue(all(set(row) == set(RESOLVE_PLAN_FIELDS) for row in rows))
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            usable, warnings = load_approved_plan(plan_path, world.media_root)
+            self.assertEqual([], warnings)
+            self.assertEqual("chart", usable[2]["placeholder"])
+            lua_path = root / "out.lua"
+            write_resolve_lua(usable, lua_path)
+            lua = lua_path.read_text(encoding="utf-8")
+            self.assertIn('placeholder = "chart"', lua)
+            self.assertIn("PLACEHOLDER", lua)
+            # Don fills the placeholder by hand; it then loads as a normal row.
+            filled = json.loads(plan_path.read_text(encoding="utf-8"))
+            filled["beats"][2]["clip_id"] = "TEN-000001"
+            filled["beats"][2]["resolved_path"] = str(world.media_root / "TEN-000001.mp4")
+            filled["beats"][2]["exists_on_disk"] = True
+            plan_path.write_text(json.dumps(filled), encoding="utf-8")
+            usable, _ = load_approved_plan(plan_path, world.media_root)
+            self.assertEqual("TEN-000001", usable[2]["clip_id"])
+
+    def test_pronoun_beat_ranking_uses_inherited_subject(self):
+        sinner = _cand("sinner", player="jannik-sinner")
+        alcaraz = _cand("alcaraz", player="carlos-alcaraz")
+        ranked = _rank_resolve_candidates(
+            "His serve is carrying him.", [alcaraz, sinner], [], subject="jannik-sinner",
+        )
+        self.assertEqual("sinner", ranked[0]["candidate"]["clip_id"])
+        wrong = next(item for item in ranked if item["candidate"]["clip_id"] == "alcaraz")
+        self.assertTrue(any("player mismatch" in note for note in wrong["penalties"]))
+
+    def test_comparison_alternation_and_benchmark_non_flip(self):
+        tracker = SubjectTracker()
+        beats = [
+            "Alcaraz has seven titles.", "Sinner has seven titles.",
+            "Alcaraz won the hard courts.", "Sinner won the clay.",
+            "He is ahead on one measure.", "He is ahead on another.",
+        ]
+        tracker.start_section(beats)
+        subjects = [tracker.intended_subject(text) for text in beats]
+        self.assertEqual(
+            ["carlos-alcaraz", "jannik-sinner", "carlos-alcaraz",
+             "jannik-sinner", "carlos-alcaraz", "jannik-sinner"],
+            subjects,
+        )
+        tracker = SubjectTracker()
+        beats = [
+            "Mensik is the chaos engine.", "His numbers are terrifying.",
+            "Isner finished his career at 78.8%.", "His serve can swing a match.",
+            "Mensik is still nineteen.",
+        ]
+        tracker.start_section(beats)
+        subjects = [tracker.intended_subject(text) for text in beats]
+        self.assertEqual(
+            ["jakub-mensik", "jakub-mensik", "john-isner", "jakub-mensik", "jakub-mensik"],
+            subjects,
+        )
 
 
 if __name__ == "__main__":

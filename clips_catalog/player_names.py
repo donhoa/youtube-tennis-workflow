@@ -31,6 +31,17 @@ PLAYER_ALIASES = {
     "sabalenka": "aryna-sabalenka",
     "gauff": "coco-gauff",
     "rybakina": "elena-rybakina",
+    # Historical benchmark players named in long-form scripts; recognizing them
+    # lets era beats become placeholders when the catalog has no footage.
+    "sampras": "pete-sampras",
+    "agassi": "andre-agassi",
+    "wilander": "mats-wilander",
+    "edberg": "stefan-edberg",
+    "roddick": "andy-roddick",
+    "isner": "john-isner",
+    "ivanisevic": "goran-ivanisevic",
+    "ivaniševič": "goran-ivanisevic",
+    "opelka": "reilly-opelka",
 }
 
 
