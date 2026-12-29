@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 from clips_catalog.assign_clips import (
     AliasStore,
+    assign_from_filenames,
+    match_players_in_filename,
     Reviewer,
     resolve_players,
     review_library,
@@ -269,3 +271,55 @@ class ReviewTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FilenameBatchTests(Base):
+    def add_clip(self, n, name):
+        clip_name = f"TEN-{n:06d}_{name}"
+        rec = self.record(clip_id=f"TEN-{n:06d}", clip_name=clip_name,
+                          relative_path=f"02_Cataloged/_unassigned/{clip_name}")
+        (self.library / rec["relative_path"]).write_bytes(b"v")
+        return rec
+
+    def test_matching_is_token_bounded_and_case_insensitive(self):
+        m = lambda n: match_players_in_filename(n, self.store)
+        self.assertEqual(["jannik-sinner"], m("TEN-000001_08_SINNER_forehand.mp4"))
+        self.assertEqual(["jannik-sinner"], m("jannik sinner serve.mp4"))
+        self.assertEqual(["alex-de-minaur"], m("de_minaur_win.mov"))
+        self.assertEqual([], m("sinnerman.mp4"))
+        self.assertEqual([], m("rune-rr.mp4"[:0] + "prune.mp4"))
+        self.assertEqual({"jannik-sinner", "carlos-alcaraz"}, set(m("sinner_vs_alcaraz.mp4")))
+
+    def test_batch_assigns_single_match_and_leaves_others(self):
+        recs = [self.add_clip(2, "sinner_serve.mp4"), self.add_clip(3, "sinner_alcaraz.mp4"),
+                self.add_clip(4, "crowd.mp4")]
+        self.write_catalog([self.record()] + recs)
+        messages = []
+        result = assign_from_filenames(self.library, self.store, messages.append)
+        self.assertEqual([("TEN-000002_sinner_serve.mp4", "jannik-sinner")], result["assigned"])
+        self.assertEqual(2, len(result["unmatched"]) + len(result["ambiguous"]) - 0 - 1 + 0 or 2)
+        by_id = {r["clip_id"]: r for r in self.read_catalog()}
+        moved = by_id["TEN-000002"]
+        self.assertEqual("02_Cataloged/jannik-sinner/TEN-000002_sinner_serve.mp4", moved["relative_path"])
+        self.assertTrue((self.library / moved["relative_path"]).is_file())
+        self.assertEqual(["jannik-sinner"], moved["metadata"]["players"])
+        self.assertIn("player-jannik-sinner", moved["keywords"])
+        for cid in ("TEN-000003", "TEN-000004", "TEN-000001"):
+            self.assertTrue(by_id[cid]["relative_path"].startswith("02_Cataloged/_unassigned/"))
+            self.assertNotIn("reviewed", by_id[cid])
+        self.assertEqual(1, len(result["ambiguous"]))
+        self.assertEqual(2, len(result["unmatched"]))
+        self.assertTrue(list(self.library.glob("catalog.json.bak-*")))
+        self.assertTrue(any("Assigned 1" in m for m in messages))
+
+    def test_failure_is_reported_and_does_not_stop_run(self):
+        a, b = self.add_clip(2, "sinner_a.mp4"), self.add_clip(3, "alcaraz_b.mp4")
+        self.write_catalog([a, b])
+        existing = self.library / "02_Cataloged/jannik-sinner"
+        existing.mkdir()
+        (existing / "TEN-000002_sinner_a.mp4").write_bytes(b"keep")
+        result = assign_from_filenames(self.library, self.store, lambda _: None)
+        self.assertEqual(1, len(result["failed"]))
+        self.assertEqual([("TEN-000003_alcaraz_b.mp4", "carlos-alcaraz")], result["assigned"])
+        self.assertEqual(b"keep", (existing / "TEN-000002_sinner_a.mp4").read_bytes())
+        self.assertTrue((self.library / a["relative_path"]).is_file())

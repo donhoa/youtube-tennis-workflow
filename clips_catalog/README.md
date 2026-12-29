@@ -74,6 +74,8 @@ Steps through catalog clips in `02_Cataloged/_unassigned/` that are not yet `rev
 - **`x`**: trash a low-quality clip. The file moves to `<library>/_trash/` (never deleted) and the record is kept with `discarded: true`, `reviewed: true`. Trashed clips are omitted from `metadata.csv` (and so from the Resolve import) and are ignored by `--sync-only` duration fill; delete `_trash/` yourself when ready.
 - **`s`** skip (shown again next run), **`u`** undo the last assignment only (including a trash), **`q`** save and quit.
 
+**Batch by filename:** `python clips_catalog/assign_clips.py --library-dir <library> --from-filenames` applies immediately, with no preview or prompts. Every unreviewed `_unassigned` clip whose filename contains exactly one known player (alias or full name, case-insensitive, whole tokens only, e.g. `08_sinner_serve.mp4`) is assigned the same way as the interactive player flow (file moved, `relative_path`, `metadata.players`, description, keywords updated). Clips with no match or several different players are left untouched for normal review. Existing destination files are never overwritten; a clip that fails is reported and skipped. The catalog is backed up first, and a summary lists what was assigned and what is left.
+
 `catalog.json` is backed up (`catalog.json.bak-<timestamp>`) at the start of each run and written atomically after every clip. On exit, missing durations are filled and `metadata.csv` is rebuilt. Optional record fields `content_tags` and `reviewed` are only used by this tool and `--sync-only` keyword rebuilding.
 
 ## DaVinci Resolve

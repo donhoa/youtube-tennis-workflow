@@ -126,6 +126,22 @@ def resolve_players(text: str, store: AliasStore) -> tuple[list[str], dict[str, 
     return slugs, suggestions
 
 
+def match_players_in_filename(filename: str, store: AliasStore) -> list[str]:
+    """Distinct player slugs whose alias or full name appears in the filename on token boundaries."""
+    stem = Path(filename).stem
+    tokens = [t for t in re.split(r"[^a-z0-9]+", stem.lower()) if t]
+    aliases = store.aliases
+    found: list[str] = []
+    for key, slug in {**aliases, **{v: v for v in aliases.values()}}.items():
+        words = [w for w in key.split("-") if w]
+        if not words or slug in found:
+            continue
+        size = len(words)
+        if any(tokens[i : i + size] == words for i in range(len(tokens) - size + 1)):
+            found.append(slug)
+    return found
+
+
 def join_names(names: list[str]) -> str:
     if len(names) <= 1:
         return "".join(names)
@@ -403,6 +419,55 @@ class Reviewer:
         return stats
 
 
+def assign_from_filenames(
+    library_dir: Path,
+    store: Optional[AliasStore] = None,
+    out: Callable[[str], None] = print,
+) -> dict:
+    """Non-interactive: assign unreviewed _unassigned clips whose filename names exactly one player."""
+    library_dir = library_dir.expanduser().resolve()
+    catalog_path = library_dir / "catalog.json"
+    if not catalog_path.is_file():
+        raise FileNotFoundError(f"Catalog not found: {catalog_path}")
+    backup = backup_catalog(catalog_path)
+    if backup:
+        out(f"Backed up catalog to {backup.name}")
+    store = store or AliasStore()
+    reviewer = Reviewer(library_dir, store, input, out, open_clips=False)
+    assigned: list[tuple[str, str]] = []
+    unmatched: list[str] = []
+    ambiguous: list[str] = []
+    failed: list[tuple[str, str]] = []
+    try:
+        for rec in reviewer.candidates():
+            name = rec.get("clip_name") or Path(rec["relative_path"]).name
+            slugs = match_players_in_filename(name, store)
+            if not slugs:
+                unmatched.append(name)
+            elif len(slugs) > 1:
+                ambiguous.append(name)
+            else:
+                try:
+                    reviewer.apply_players(rec, slugs)
+                    assigned.append((name, slugs[0]))
+                except Exception as error:
+                    failed.append((name, str(error)))
+    finally:
+        if populate_clip_durations(reviewer.catalog, library_dir):
+            reviewer.save()
+        export_metadata(reviewer.catalog, library_dir / "metadata.csv")
+    for name, slug in assigned:
+        out(f"  {name} -> {slug}")
+    for name, error in failed:
+        out(f"  FAILED {name}: {error}")
+    out(
+        f"\nAssigned {len(assigned)} by filename. Left for review: {len(unmatched)} with no player match, "
+        f"{len(ambiguous)} matching several players; {len(failed)} failed (left untouched). "
+        "Run without --from-filenames to review the rest."
+    )
+    return {"assigned": assigned, "unmatched": unmatched, "ambiguous": ambiguous, "failed": failed}
+
+
 def backup_catalog(catalog_path: Path) -> Optional[Path]:
     if not catalog_path.exists():
         return None
@@ -444,7 +509,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Review and assign clips in 02_Cataloged/_unassigned/.")
     parser.add_argument("--library-dir", required=True, type=Path)
     parser.add_argument("--no-open", action="store_true", help="Don't open each clip with `open`.")
+    parser.add_argument(
+        "--from-filenames",
+        action="store_true",
+        help="Non-interactively assign clips whose filename names exactly one player.",
+    )
     args = parser.parse_args()
+    if args.from_filenames:
+        assign_from_filenames(args.library_dir)
+        return
     review_library(args.library_dir, open_clips=not args.no_open)
 
 
