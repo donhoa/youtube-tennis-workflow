@@ -11,12 +11,12 @@ from pathlib import Path, PurePosixPath
 if __package__:
     from .match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
-    detect_placeholder, parse_script, score_candidates, split_beats,
+    detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
 )
 else:
     from match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
-    detect_placeholder, parse_script, score_candidates, split_beats,
+    detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
 )
 
 
@@ -243,10 +243,14 @@ def select_candidates(candidates, sample_count=None):
 def parse_beats(script_text):
     beats = []
     for section in parse_script(script_text):
+        section_beats = []
         for line in section.text.splitlines():
-            for text in split_beats(line):
-                if text.strip():
-                    beats.append({"section": section.name, "text": text.strip()})
+            section_beats.extend(
+                text.strip() for text in split_beats(line) if text.strip()
+            )
+        # Fragments on their own line still group with a neighboring beat.
+        for text in group_fragments(section_beats):
+            beats.append({"section": section.name, "text": text})
     if not beats:
         raise ValueError("The script contains no non-empty lines or beats.")
     return beats
@@ -256,6 +260,7 @@ def match_beats(beats, candidates):
     if not candidates:
         raise ValueError("No usable catalog candidates are available.")
     usage = {}
+    history = []
     matches = []
     previous_path = None
     by_path = {candidate["file_path"]: candidate for candidate in candidates}
@@ -293,9 +298,13 @@ def match_beats(beats, candidates):
         if unused:
             available = unused
         query = "\n".join(part for part in (beat["section"], beat["text"]) if part)
-        ranked = score_candidates(query, None, available, usage, subject=subject)
+        ranked = score_candidates(
+            query, None, available, usage, subject=subject, history=history,
+            is_hook=number == 1, section_text=beat["section"],
+        )
         chosen = by_path[ranked[0]["file_path"]]
         usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
+        history.append({"clip_id": chosen["file_path"], **ranked[0]})
         previous_path = chosen["file_path"]
         matches.append({"beat": beat, "clip": chosen, "intended_subject": subject})
     return matches

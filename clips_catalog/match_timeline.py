@@ -16,10 +16,11 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
 if __package__:
-    from . import ai_section_review, clip_intent, player_names
+    from . import ai_section_review, clip_intent, clip_style, player_names
 else:
     import ai_section_review
     import clip_intent
+    import clip_style
     import player_names
 
 
@@ -256,6 +257,51 @@ def parse_script(text: str) -> list[Section]:
     return sections
 
 
+# Concrete visual subjects that make even a very short sentence its own beat
+# ("The crowd erupts.", "A forehand winner."). Abstract/rhetorical fragments
+# without one ("Six.", "Systemic.", "Aces are the headline.") group with a
+# neighbor instead of forcing a clip cut.
+_FRAGMENT_VISUAL_TERMS = (
+    "crowd", "fans", "stadium", "trophy", "forehand", "backhand", "volley",
+    "rally", "handshake", "interview", "winner", "drop shot", "smash",
+)
+
+
+def _is_fragment(beat: str) -> bool:
+    words = TOKEN.findall(beat)
+    if len(words) > 4:
+        return False
+    if _known_entities(beat):
+        return False
+    lowered = beat.casefold()
+    return not any(term in lowered for term in _FRAGMENT_VISUAL_TERMS)
+
+
+def group_fragments(beats: list[str]) -> list[str]:
+    """Group rhetorical fragment sentences under a neighboring beat's clip.
+
+    A fragment (<=4 words, no named player, no concrete visual subject)
+    merges into the previous beat; a leading fragment merges into the next
+    beat. List sentences are single beats already and are never split here.
+    """
+    grouped: list[str] = []
+    pending: list[str] = []
+    for beat in beats:
+        if _is_fragment(beat):
+            if grouped:
+                grouped[-1] = f"{grouped[-1]} {beat}"
+            else:
+                pending.append(beat)
+            continue
+        if pending:
+            beat = " ".join([*pending, beat])
+            pending = []
+        grouped.append(beat)
+    if pending:
+        grouped.append(" ".join(pending))
+    return grouped
+
+
 def split_beats(text: str) -> list[str]:
     protected = re.sub(
         r"\bu\.\s*s\.",
@@ -263,12 +309,20 @@ def split_beats(text: str) -> list[str]:
         text,
         flags=re.IGNORECASE,
     )
-    beats = [
-        part.replace("\ue000", ".").strip()
-        for part in BEAT_SPLIT.split(protected)
-        if part.strip()
-    ]
-    return beats or [text.strip()]
+    # Clause splits on ", and/but/..." are skipped inside comma lists
+    # ("Indian Wells, Miami, Monte-Carlo, and Shanghai"): a list sentence is
+    # one beat held under one clip, never cut per item.
+    beats = []
+    start = 0
+    for match in BEAT_SPLIT.finditer(protected):
+        segment = protected[start:match.start()]
+        if match.start() > 0 and protected[match.start() - 1] == "," and segment.count(",") >= 2:
+            continue
+        beats.append(segment)
+        start = match.end()
+    beats.append(protected[start:])
+    beats = [part.replace("\ue000", ".").strip() for part in beats if part.strip()]
+    return group_fragments(beats) or [text.strip()]
 
 
 def probe_duration_sec(path: Path) -> float:
@@ -495,6 +549,13 @@ def clip_features(clip: dict) -> dict:
         features["years"].add(clip["year"])
     if clip.get("grand_slam"):
         features["slams"].add(clip["grand_slam"])
+    features.update(clip_style.infer_style(
+        text,
+        moment=clip.get("moment_type") or clip.get("moment_types") or (),
+        shot=clip.get("shot_type") or clip.get("shot_types") or clip.get("framing") or (),
+        tone=clip.get("tone") or clip.get("tones") or clip.get("mood") or (),
+        actions=clip.get("actions", ()),
+    ))
     return features
 
 
@@ -673,7 +734,8 @@ def _rationale(features: dict, clip: dict, repeat_penalty: bool, fallback: bool)
 
 
 def score_candidates(text: str, target_duration_sec: Optional[float], clips: list[dict], usage: dict,
-                     subject: Optional[str] = None) -> list[dict]:
+                     subject: Optional[str] = None, history: Optional[list[dict]] = None,
+                     is_hook: bool = False, section_text: Optional[str] = None) -> list[dict]:
     features = beat_features(text)
     if subject:
         features = {**features, "entities": features["entities"] | {subject}}
@@ -699,11 +761,16 @@ def score_candidates(text: str, target_duration_sec: Optional[float], clips: lis
             "description": clip.get("description", ""), "tokens": data["tokens"],
             "angles": data["cues"] & set(ANGLE_TAGS),
             "tags": set(clip.get("keywords", ())) | data["cues"],
+            "moment_types": data.get("moment_types", set()),
+            "shot_types": data.get("shot_types", set()),
+            "tones": data.get("tones", set()),
+            "style_actions": data.get("style_actions", set()),
             "_clip": clip,
         })
     ranked = _rank_resolve_candidates(
-        text, adapted, [], target_duration_sec=target_duration_sec,
+        text, adapted, history or [], target_duration_sec=target_duration_sec,
         score_duration=target_duration_sec is not None, subject=subject,
+        is_hook=is_hook, section_text=section_text, allow_previous=True,
     )
     raw_scores = []
     for item in ranked:
@@ -733,6 +800,18 @@ def score_candidates(text: str, target_duration_sec: Optional[float], clips: lis
                 "matched_grand_slams": sorted(features["slams"] & clip["features"]["slams"]),
                 "matched_actions": sorted(features["actions"] & clip["features"]["actions"]),
             },
+            "moment_types": sorted(
+                (clip.get("_scoring_candidate") or {}).get("moment_types")
+                or clip["features"].get("moment_types", ())
+            ),
+            "shot_types": sorted(
+                (clip.get("_scoring_candidate") or {}).get("shot_types")
+                or clip["features"].get("shot_types", ())
+            ),
+            "tones": sorted(
+                (clip.get("_scoring_candidate") or {}).get("tones")
+                or clip["features"].get("tones", ())
+            ),
             "_repeat_penalty": repeated,
             "_fallback": fallback,
         })
@@ -747,6 +826,7 @@ def match_beats(sections: list[Section], clips: list[dict], fps: int) -> tuple[l
     beats = []
     timeline_frame = 0
     usage: dict[str, int] = {}
+    history: list[dict] = []
     tracker = SubjectTracker()
     catalog_players = set()
     catalog_slams = set()
@@ -769,9 +849,14 @@ def match_beats(sections: list[Section], clips: list[dict], fps: int) -> tuple[l
             if placeholder:
                 ranked, chosen, source_frames, segments = [], None, 0, []
             else:
-                ranked = score_candidates(text, target_duration, clips, usage, subject=subject)
+                ranked = score_candidates(
+                    text, target_duration, clips, usage, subject=subject,
+                    history=history, is_hook=beat_number == 1,
+                    section_text=section.name,
+                )
                 chosen = ranked[0]
                 usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
+                history.append({"clip_id": chosen["file_path"], **chosen})
                 source_frames = next(
                     item["source_frames"] for item in clips if item["file_path"] == chosen["file_path"]
                 )
@@ -1205,6 +1290,8 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
     for key in (
         "keywords", "tags", "actions", "framing", "angle", "camera_angle",
         "setting", "court_surface", "format", "pacing",
+        "moment_type", "moment_types", "shot_type", "shot_types",
+        "tone", "tones", "mood",
     ):
         tags.extend(_record_text_values(record, key))
     description = _first_metadata_text(record, "description") or ""
@@ -1249,6 +1336,15 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
         },
         "tags": {tag.casefold().replace("_", "-") for tag in tags},
     }
+    candidate.update(clip_style.infer_style(
+        searchable_text,
+        moment=_record_text_values(record, "moment_type") + _record_text_values(record, "moment_types"),
+        shot=(_record_text_values(record, "shot_type") + _record_text_values(record, "shot_types")
+              + _record_text_values(record, "framing")),
+        tone=(_record_text_values(record, "tone") + _record_text_values(record, "tones")
+              + _record_text_values(record, "mood")),
+        actions=_record_text_values(record, "actions"),
+    ))
     return candidate, None
 
 
@@ -1354,18 +1450,54 @@ def _target_duration_sec(beat_text: str) -> float:
     return max(1.0, len(TOKEN.findall(beat_text)) / 2.5)
 
 
+# Style scoring weights (clip_style vocabulary), in line with existing
+# magnitudes: player match +14, stroke/tournament +9, hook cinematic +4,
+# mismatches -15..-35. Style never overrides wrong-player penalties.
+STYLE_TROPHY_BONUS = 6          # winning-moment / trophy-lift on a trophy beat
+STYLE_TROPHY_REPEAT_PENALTY = 6  # same moment type as previous trophy clip
+STYLE_MOMENT_OFF_BEAT_PENALTY = 6  # moment footage spent on a non-trophy beat
+STYLE_CLOSEUP_BONUS = 4         # close-up/reaction on hook or pressure beats
+STYLE_TONE_BONUS = 4            # archetype tone match (capped)
+STYLE_TONE_OPPOSITE_PENALTY = 3
+STYLE_ACTION_BONUS = 5          # shot-topic action match (serve, return, ...)
+STYLE_SPECIFIC_ACTION_PENALTY = 4  # beat names serve-plus-one/double-fault, clip lacks it
+# Reuse: fresh beats perfect repeat (Don's preference). Window widened from
+# 4 to 8 selections; penalty decays 14,12,...,2 by distance (adjacent repeat
+# is already hard-blocked), older uses cost 4 each capped at 12.
+REUSE_WINDOW = 8
+REUSE_BASE_PENALTY = 16
+REUSE_OLD_PER_USE = 4
+REUSE_OLD_CAP = 12
+REUSE_RECENT_CAP = 12  # never outweighs player identity (+14) on its own
+
+
+def _history_clip_id(item: dict):
+    return item.get("clip_id") or item.get("file_path")
+
+
 def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: list[dict],
                              is_hook: bool = False, allow_previous: bool = False,
                              target_duration_sec: Optional[float] = None,
                              score_duration: bool = True,
-                             subject: Optional[str] = None) -> list[dict]:
+                             subject: Optional[str] = None,
+                             section_text: Optional[str] = None) -> list[dict]:
     previous = history[-1] if history else None
     available = [
         candidate for candidate in candidates
-        if allow_previous or previous is None or candidate["clip_id"] != previous["clip_id"]
+        if allow_previous or previous is None
+        or candidate["clip_id"] != _history_clip_id(previous)
     ]
     ranked = []
-    recent = history[-4:]
+    recent = history[-REUSE_WINDOW:]
+    trophy_beat = clip_style.is_trophy_beat(beat_text)
+    pressure_beat = is_hook or clip_style.is_pressure_beat(beat_text)
+    desired_tones = clip_style.beat_tones(beat_text) | clip_style.beat_tones(section_text or "")
+    wanted_actions = clip_style.beat_actions(beat_text)
+    previous_moment_types = set()
+    for item in reversed(history):
+        if item.get("moment_types"):
+            previous_moment_types = set(item["moment_types"])
+            break
     last_two_surfaces = [item["surface"] for item in history[-2:] if item.get("surface")]
     previous_tournament = previous.get("tournament") if previous else None
     previous_stroke = previous.get("stroke") if previous else None
@@ -1423,6 +1555,53 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
         intent_delta, intent_notes = _intent_adjustment(beat_text, candidate)
         score += intent_delta
         penalties.extend(intent_notes)
+        moment_types = set(candidate.get("moment_types") or ())
+        if moment_types and not trophy_beat:
+            # Winning-moment/trophy-lift footage is scarce; reserve it for
+            # trophy beats instead of spending it as generic subject B-roll.
+            score -= STYLE_MOMENT_OFF_BEAT_PENALTY
+            penalties.append(
+                "trophy moment footage on a non-trophy beat: "
+                f"-{STYLE_MOMENT_OFF_BEAT_PENALTY}"
+            )
+        if trophy_beat and moment_types:
+            score += STYLE_TROPHY_BONUS
+            # Alternate winning moment / trophy lift across trophy beats:
+            # repeating the previous trophy clip's only moment type loses
+            # the bonus and takes a penalty, so the other type wins ties.
+            if previous_moment_types and moment_types <= previous_moment_types:
+                score -= STYLE_TROPHY_BONUS + STYLE_TROPHY_REPEAT_PENALTY
+                penalties.append(
+                    "same trophy moment type as previous trophy clip "
+                    f"({', '.join(sorted(moment_types))}): "
+                    f"-{STYLE_TROPHY_BONUS + STYLE_TROPHY_REPEAT_PENALTY}"
+                )
+        if pressure_beat and set(candidate.get("shot_types") or ()) & {"close-up", "reaction"}:
+            score += STYLE_CLOSEUP_BONUS
+        candidate_tones = set(candidate.get("tones") or ())
+        if desired_tones and candidate_tones:
+            if desired_tones & candidate_tones:
+                score += STYLE_TONE_BONUS
+            elif any(
+                candidate_tones & clip_style.OPPOSITE_TONES.get(tone, set())
+                for tone in desired_tones
+            ):
+                score -= STYLE_TONE_OPPOSITE_PENALTY
+                penalties.append(
+                    f"tone mismatch (beat wants {', '.join(sorted(desired_tones))}, "
+                    f"clip is {', '.join(sorted(candidate_tones))}): "
+                    f"-{STYLE_TONE_OPPOSITE_PENALTY}"
+                )
+        candidate_actions = set(candidate.get("style_actions") or ())
+        if wanted_actions and candidate_actions:
+            score += STYLE_ACTION_BONUS * len(wanted_actions & candidate_actions)
+            specific = wanted_actions & {"serve-plus-one", "double-fault"}
+            if specific and not specific & candidate_actions:
+                score -= STYLE_SPECIFIC_ACTION_PENALTY
+                penalties.append(
+                    f"beat names {', '.join(sorted(specific))} but clip does not show it: "
+                    f"-{STYLE_SPECIFIC_ACTION_PENALTY}"
+                )
         recent_players = [item.get("player") for item in history[-2:]]
         if (
             len(recent_players) == 2
@@ -1436,17 +1615,22 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
             )
         repeat_ages = [
             distance for distance, item in enumerate(reversed(recent), 1)
-            if item["clip_id"] == candidate["clip_id"]
+            if _history_clip_id(item) == candidate["clip_id"]
         ]
         if repeat_ages:
-            penalty = sum(max(1, 10 - 2 * (distance - 1)) for distance in repeat_ages)
+            penalty = min(REUSE_RECENT_CAP, sum(
+                max(2, REUSE_BASE_PENALTY - 2 * distance) for distance in repeat_ages
+            ))
             score -= penalty
             penalties.append(
                 f"recent repeat with recency decay ({len(repeat_ages)} in last {len(recent)} selections): -{penalty}"
             )
-        old_uses = sum(item["clip_id"] == candidate["clip_id"] for item in history[:-4])
+        old_uses = sum(
+            _history_clip_id(item) == candidate["clip_id"]
+            for item in history[:-REUSE_WINDOW]
+        )
         if old_uses:
-            penalty = min(6, old_uses * 2)
+            penalty = min(REUSE_OLD_CAP, old_uses * REUSE_OLD_PER_USE)
             score -= penalty
             penalties.append(f"earlier clip reuse ({old_uses} previous): -{penalty}")
         if candidate["surface"] and len(last_two_surfaces) == 2 and len(set(last_two_surfaces)) == 1:
@@ -1567,6 +1751,9 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         for section in sections
     ]
     beats = [beat for group in section_beats for beat in group]
+    beat_sections = [
+        section.name for section, group in zip(sections, section_beats) for _ in group
+    ]
     if not beats:
         raise ValueError("The script contains no non-empty beats.")
     tracker = SubjectTracker()
@@ -1607,6 +1794,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
             continue
         ranked = _rank_resolve_candidates(
             text, candidates, history, is_hook=index == 1, subject=subject,
+            section_text=beat_sections[index - 1],
         ) if candidates else []
         if not ranked:
             reason = (

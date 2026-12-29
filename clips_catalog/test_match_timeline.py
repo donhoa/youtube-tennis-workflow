@@ -367,7 +367,7 @@ class TimelineMatcherTests(unittest.TestCase):
         )
         repeat = next(item for item in repeat_penalty if item["candidate"]["clip_id"] == "repeat")
         self.assertIn(
-            "recent repeat with recency decay (1 in last 2 selections): -8",
+            "recent repeat with recency decay (1 in last 2 selections): -12",
             repeat["penalties"],
         )
         older_repeat = _rank_resolve_candidates(
@@ -382,7 +382,7 @@ class TimelineMatcherTests(unittest.TestCase):
         )
         older = next(item for item in older_repeat if item["candidate"]["clip_id"] == "repeat")
         self.assertIn(
-            "recent repeat with recency decay (1 in last 4 selections): -4",
+            "recent repeat with recency decay (1 in last 4 selections): -8",
             older["penalties"],
         )
 
@@ -458,7 +458,7 @@ class TimelineMatcherTests(unittest.TestCase):
                 {"clip_id": "TEN-000003", "relative_path": "gone.mp4", "exists": False},
             ])
             script = root / "script.md"
-            script.write_text("# Wimbledon\nSinner hits a forehand. An abstract statistic.", encoding="utf-8")
+            script.write_text("# Wimbledon\nSinner hits a forehand. An abstract statistic about the season.", encoding="utf-8")
             candidates, missing = load_resolve_candidates(catalog, media_root, "sample")
             plan = build_resolve_plan(
                 script.read_text(encoding="utf-8"), candidates, missing,
@@ -1214,6 +1214,94 @@ class PlaceholderAndSubjectTests(unittest.TestCase):
             ["jakub-mensik", "jakub-mensik", "john-isner", "jakub-mensik", "jakub-mensik"],
             subjects,
         )
+
+    def test_fragment_sentences_group_with_neighboring_beat(self):
+        self.assertEqual(
+            ["Quick question. What actually makes someone the best server this year?"],
+            split_beats("Quick question. What actually makes someone the best server this year?"),
+        )
+        self.assertEqual(
+            ["He has won six straight meetings against the field. Six."],
+            split_beats("He has won six straight meetings against the field. Six."),
+        )
+        # Short but concrete/visual or named beats stay their own beats.
+        self.assertEqual(
+            ["Sinner lifts the trophy.", "The crowd erupts."],
+            split_beats("Sinner lifts the trophy. The crowd erupts."),
+        )
+
+    def test_list_sentence_is_one_beat(self):
+        beats = split_beats(
+            "Semifinals at Indian Wells, Miami, Monte-Carlo, and Shanghai, "
+            "plus finals in Madrid and Turin."
+        )
+        self.assertEqual(1, len(beats))
+
+    def test_trophy_beats_alternate_moment_types(self):
+        def candidate(clip_id, moment_types):
+            return {
+                "clip_id": clip_id, "resolved_path": f"/media/{clip_id}.mp4",
+                "player": "taylor-fritz", "players": {"taylor-fritz"},
+                "stroke": None, "strokes": set(), "tournament": None,
+                "surface": None, "duration_sec": 6.0, "tokens": set(),
+                "angles": set(), "tags": set(), "moment_types": set(moment_types),
+                "shot_types": set(), "tones": set(), "style_actions": set(),
+            }
+        candidates = [
+            candidate("a-win", {"winning-moment"}),
+            candidate("b-win", {"winning-moment"}),
+            candidate("c-lift", {"trophy-lift"}),
+        ]
+        first = _rank_resolve_candidates("Fritz finally has a title this season.", candidates, [])
+        history = [first[0]["candidate"]]
+        second = _rank_resolve_candidates(
+            "Another trophy followed soon after for him.", candidates, history,
+        )
+        self.assertNotEqual(
+            first[0]["candidate"]["moment_types"],
+            second[0]["candidate"]["moment_types"],
+        )
+
+    def test_archetype_tone_prefers_matching_clip(self):
+        def candidate(clip_id, tones):
+            return {
+                "clip_id": clip_id, "resolved_path": f"/media/{clip_id}.mp4",
+                "player": "jakub-mensik", "players": {"jakub-mensik"},
+                "stroke": None, "strokes": set(), "tournament": None,
+                "surface": None, "duration_sec": 6.0, "tokens": set(),
+                "angles": set(), "tags": set(), "moment_types": set(),
+                "shot_types": set(), "tones": set(tones), "style_actions": set(),
+            }
+        ranked = _rank_resolve_candidates(
+            "Mensik is volatile, a chaos engine nobody can solve yet.",
+            [candidate("a-controlled", {"controlled"}),
+             candidate("z-volatile", {"volatile"})],
+            [],
+        )
+        self.assertEqual("z-volatile", ranked[0]["candidate"]["clip_id"])
+
+    def test_fresh_clip_beats_perfect_repeat(self):
+        def candidate(clip_id, strokes):
+            return {
+                "clip_id": clip_id, "resolved_path": f"/media/{clip_id}.mp4",
+                "player": "jannik-sinner", "players": {"jannik-sinner"},
+                "stroke": next(iter(strokes), None), "strokes": set(strokes),
+                "tournament": None, "surface": None, "duration_sec": 6.0,
+                "tokens": set(), "angles": set(), "tags": set(),
+                "moment_types": set(), "shot_types": set(), "tones": set(),
+                "style_actions": set(),
+            }
+        perfect = candidate("a-perfect", {"backhand"})
+        fresh = candidate("z-fresh", set())
+        history = [
+            {"clip_id": "a-perfect"}, {"clip_id": "other"},
+        ]
+        ranked = _rank_resolve_candidates(
+            "Sinner hits a backhand winner down the line.",
+            [perfect, fresh], history,
+        )
+        self.assertEqual("z-fresh", ranked[0]["candidate"]["clip_id"])
+
 
 
 if __name__ == "__main__":
