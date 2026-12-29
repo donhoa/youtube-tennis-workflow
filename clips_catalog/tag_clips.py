@@ -18,40 +18,17 @@ from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+if __package__:
+    from .player_names import PLAYER_ALIASES, aliases
+else:
+    from player_names import PLAYER_ALIASES, aliases
+
 
 MODEL = "gemini-3.5-flash-lite"
 CSV_HEADERS = ["Clip Name", "Keywords", "Description", "Duration (s)", "Year"]
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 CLIP_ID_PATTERN = re.compile(r"^TEN-(\d{6})$")
 PLAYER_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:[ -][a-z0-9]+)*$")
-PLAYER_ALIASES = {
-    "sinner": "jannik-sinner",
-    "alcaraz": "carlos-alcaraz",
-    "djokovic": "novak-djokovic",
-    "zverev": "alexander-zverev",
-    "nadal": "rafael-nadal",
-    "federer": "roger-federer",
-    "fritz": "taylor-fritz",
-    "mensik": "jakub-mensik",
-    "medvedev": "daniil-medvedev",
-    "rublev": "andrey-rublev",
-    "tsitsipas": "stefanos-tsitsipas",
-    "ruud": "casper-ruud",
-    "draper": "jack-draper",
-    "shelton": "ben-shelton",
-    "tiafoe": "frances-tiafoe",
-    "de-minaur": "alex-de-minaur",
-    "deminaur": "alex-de-minaur",
-    "musetti": "lorenzo-musetti",
-    "rune": "holger-rune",
-    "fonseca": "joao-fonseca",
-    "swiatek": "iga-swiatek",
-    "sabalenka": "aryna-sabalenka",
-    "gauff": "coco-gauff",
-    "rybakina": "elena-rybakina",
-}
-
-
 class Pacing(str, Enum):
     FAST = "fast-pace"
     MEDIUM = "medium-pace"
@@ -176,7 +153,7 @@ ClipMetadata = GeminiClipAnalysis
 
 def normalize_player_slug(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    return PLAYER_ALIASES.get(slug, slug)
+    return aliases().get(slug, slug)
 
 
 def parse_analysis(data: dict) -> GeminiClipAnalysis:

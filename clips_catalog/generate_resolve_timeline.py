@@ -159,6 +159,7 @@ def _candidate_from_record(record, index, media_path):
         "description": " ".join(text_fields),
         "keywords": [],
         "players": candidate["players"],
+        "actions": _text_values(_record_value(record, metadata, "actions", [])),
         "year": candidate["year"],
         "grand_slam": candidate["grand_slam"],
     }
@@ -186,6 +187,8 @@ def load_candidates(catalog_path, media_root):
     for index, record in enumerate(catalog["clips"], 1):
         if not isinstance(record, dict):
             invalid.append(f"entry {index} is not an object")
+            continue
+        if record.get("discarded") is True:
             continue
         raw_path = record.get("relative_path") or record.get("file_path")
         clip_id = record.get("clip_id", index)
@@ -288,10 +291,19 @@ def lua_quote(value):
 
 
 def render_lua(matches):
+    def timing(clip):
+        fields = []
+        if clip.get("target_duration_sec") is not None:
+            fields.append(f", targetDuration = {clip['target_duration_sec']}")
+        if clip.get("duration_sec") is not None and clip.get("target_duration_sec") is not None:
+            fields.append(f", sourceDuration = {clip['duration_sec']}")
+        return "".join(fields)
+
     clips = "\n".join(
-        "    { id = %s, path = %s }," % (
+        "    { id = %s, path = %s%s }," % (
             lua_quote(match["clip"]["clip_id"]),
             lua_quote(match["clip"]["file_path"]),
+            timing(match["clip"]),
         )
         for match in matches
     )
@@ -346,7 +358,24 @@ for _, clip in ipairs(clips) do
     if not imported or not imported[1] then
         print("FAILED: import " .. clip.path)
     else
-        local appended = pool:AppendToTimeline({{imported[1]}})
+        local appended
+        if clip.targetDuration and clip.sourceDuration then
+            local fps = tonumber(imported[1]:GetClipProperty("FPS"))
+            if not fps or fps <= 0 then
+                print("FAILED: cannot determine source FPS for " .. clip.path)
+            else
+                local sourceFrames = math.max(1, math.floor(clip.sourceDuration * fps + 0.5))
+                local length = math.min(sourceFrames, math.max(1, math.floor(clip.targetDuration * fps + 0.5)))
+                local startFrame = math.min(math.floor(fps * 0.25 + 0.5), sourceFrames - length)
+                local endFrame = startFrame + length
+                appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], startFrame = startFrame, endFrame = endFrame}}}})
+            end
+        else
+            if clip.targetDuration then
+                print("WARNING: missing source duration; appending untrimmed " .. clip.path)
+            end
+            appended = pool:AppendToTimeline({{imported[1]}})
+        end
         if not appended or (type(appended) == "table" and #appended == 0) then
             print("FAILED: append " .. clip.path)
         end
