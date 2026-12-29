@@ -127,6 +127,14 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
             self.assertEqual("sinner-wimbledon", ids[0])
             self.assertEqual(3, len(set(ids)))
 
+    def test_scoring_does_not_add_artificial_trim_timing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._catalog(root, [{"description": "A tennis point."}])
+            matches = match_beats(parse_beats("A tennis point."), load_candidates(catalog, media_root))
+            self.assertNotIn("target_duration_sec", matches[0]["clip"])
+            self.assertNotIn("targetDuration", render_lua(matches).split("local clips =", 1)[1].split("}", 1)[0])
+
     def test_candidate_matching_uses_filename_and_relative_path_cues(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

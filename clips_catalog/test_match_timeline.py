@@ -738,6 +738,57 @@ class TimelineMatcherTests(unittest.TestCase):
             clips.append(clip)
         self.assertEqual("/tmp/z.mp4", score_candidates("Alcaraz plays.", 2.0, clips, {})[0]["file_path"])
 
+    def test_description_mention_does_not_override_structured_player_conflict(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {"clip_id": "wrong", "relative_path": "wrong.mp4",
+                 "players": ["jannik-sinner"], "description": "Sinner discusses Alcaraz."},
+            ])
+            candidates, _ = load_resolve_candidates(catalog, media_root, "all")
+            ranked = _rank_resolve_candidates("Alcaraz plays.", candidates, [])
+            self.assertIn("player mismatch: -35", ranked[0]["penalties"])
+            clip = {"file_path": "/tmp/wrong.mp4", "duration_sec": 4.0, "source_frames": 96,
+                    "description": "Sinner discusses Alcaraz.", "keywords": [],
+                    "players": ["jannik-sinner"], "year": None, "grand_slam": None, "actions": []}
+            clip["features"] = clip_features(clip)
+            self.assertLess(score_candidates("Alcaraz plays.", 2, [clip], {})[0]["score"], 0)
+
+    def test_unknown_duration_is_penalized_relative_to_slightly_long_clip(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-unknown", "relative_path": "unknown.mp4"},
+                {"clip_id": "z-known", "relative_path": "known.mp4", "duration_sec": 2.1},
+            ], "A point.")
+            self.assertEqual("z-known", plan["beats"][0]["clip_id"])
+
+    def test_fcpxml_and_resolve_use_same_scoring_for_same_clip(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            record = {"clip_id": "clip", "relative_path": "clip.mp4",
+                      "players": ["jannik-sinner"], "description": "Sinner hits a backhand.",
+                      "actions": ["shot-backhand"], "duration_sec": 4.0}
+            catalog, media_root = self._resolve_catalog(root, [record])
+            candidates, _ = load_resolve_candidates(catalog, media_root, "all")
+            text = "Sinner hits a backhand."
+            resolve_score = _rank_resolve_candidates(text, candidates, [])[0]["score"]
+            clip = {"file_path": candidates[0]["resolved_path"], "duration_sec": 4.0,
+                    "source_frames": 96, "description": record["description"], "keywords": [],
+                    "players": record["players"], "year": None, "grand_slam": None,
+                    "actions": record["actions"]}
+            clip["features"] = clip_features(clip)
+            legacy = score_candidates(text, 1.6, [clip], {})
+            self.assertEqual(round(resolve_score, 3), legacy[0]["score"])
+
+    def test_bad_learned_aliases_warn_and_keep_builtin_matching(self):
+        from clips_catalog import player_names
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "aliases.json"
+            path.write_text("{bad json", encoding="utf-8")
+            with patch.object(player_names, "ALIASES_PATH", path), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertIn("carlos-alcaraz", beat_features("Alcaraz plays.")["entities"])
+            self.assertIn("warning", stderr.getvalue().lower())
+
     def test_legacy_features_do_not_infer_serve_from_return_description(self):
         features = clip_features({
             "description": "A return of serve.", "keywords": [], "players": [],
@@ -940,7 +991,9 @@ class AiReviewFlowTests(unittest.TestCase):
         def failing(payload, model):
             raise RuntimeError("boom")
 
-        self.assertEqual(0, self.run_main(hook=failing))
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(0, self.run_main(hook=failing))
+        self.assertIn("WARNING: AI review", stdout.getvalue())
         saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
         baseline, _ = self.world.build()
         self.assertEqual(baseline["beats"], saved["beats"])

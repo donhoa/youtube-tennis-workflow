@@ -9,9 +9,9 @@ import sys
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .match_timeline import clip_features, parse_script, score_candidates, split_beats
+    from .match_timeline import _resolve_candidate, clip_features, parse_script, score_candidates, split_beats
 else:
-    from match_timeline import clip_features, parse_script, score_candidates, split_beats
+    from match_timeline import _resolve_candidate, clip_features, parse_script, score_candidates, split_beats
 
 
 DEFAULT_CATALOG = "clips_catalog/catalog.json"
@@ -155,6 +155,8 @@ def _candidate_from_record(record, index, media_path):
         "grand_slam": slam if isinstance(slam, str) else None,
         "players": [str(player) for player in players if isinstance(player, str)],
     }
+    scoring_record = {**record, "relative_path": str(media_path)}
+    candidate["_scoring_candidate"], _ = _resolve_candidate(scoring_record, index, media_path.parent)
     feature_input = {
         "description": " ".join(text_fields),
         "keywords": [],
