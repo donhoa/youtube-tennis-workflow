@@ -4,31 +4,73 @@ Preferences sent to Gemini during the AI section-review phase of `clips_catalog/
 They guide the AI prompt only. The one exception is the hook preference: cinematic clips for the
 first beat of the first section are also favored by deterministic scoring.
 
+Long-form only.
+
 ## Empty slots are editorial instructions
 
 Some rules below say to leave a beat's footage slot empty. Today that is an instruction to the
 editor, handled as a manual edit: the current AI review always expects a clip ID, and pipeline
-support for intentional gaps has been deferred. Treat any clip the pipeline places in such a beat
-as a placeholder to clear or replace by hand.
+support for intentional gaps has been deferred. For such a beat, place the least intrusive
+available clip of the section's main player as an explicit placeholder to clear or replace by
+hand; do not spend a distinctive or scarce clip on a slot that will be emptied.
+
+## Who is on screen
+
+- A beat that names a player shows that player. A beat that uses a pronoun ("he", "his") shows
+  the player the pronoun refers to — resolve it from the surrounding script and treat the beat
+  as naming that player. Never show a different player on a pronoun beat.
+- In comparison sections, alternate the two players across consecutive beats rather than
+  staying on one side.
+- A benchmark or cautionary player mentioned briefly inside another player's section is a
+  brief cutaway, not a subject change; return to the section subject on the next beat. If no
+  footage of a briefly mentioned current player is available, stay with the section's main
+  player. Historical-era benchmarks are different: see rule 8.
 
 ## Rules
 
-1. **Opening hooks.** Favor a cinematic shot of the right player, even from another match, as long
-   as it cannot be mistaken for footage of the specific point or match being discussed. This is a
-   teaser exception only; it does not apply when a point is analyzed later.
-   - Blind-test hooks that intentionally hide identities: leave the slot empty for manual editing.
-     Do not reveal the players early.
-2. **Named-match specifics.** When analyzing a specific point from a named match, use footage of
-   that point or leave the slot empty for the editor to source. For stats or a summary about a
-   named match, use footage from that match or leave it empty. No other-match or generic
-   substitutes.
+1. **Opening hooks.** Favor a cinematic close-up or reaction shot of the right player, even
+   from another match, as long as it cannot be mistaken for footage of the specific point or
+   match being discussed. This is a teaser exception only; it does not apply when a point is
+   analyzed later.
+   - Blind-test hooks that intentionally hide identities: leave the slot empty for manual
+     editing. Do not reveal the players early.
+2. **Named-match specifics.** When analyzing a specific point from a named match, use footage
+   of that point or leave the slot empty for the editor to source. For stats or a summary
+   about a named match, use footage from that match or leave it empty. No other-match or
+   generic substitutes.
 3. **Charts and graphics.** Leave beats devoted to explaining a chart or graphic empty; the
-   graphic is the visual.
-4. **Aggregate stats and trends.** Prefer the named player doing the relevant action (e.g. serving
-   for an ace-rate stat). Representative footage is acceptable for stats spanning many matches.
-5. **Brief comparisons.** When another player is mentioned briefly, show that player if footage is
-   available; otherwise stay with the section's main player.
-6. **Pressure or momentum without a specific point.** Prefer a reaction or close-up of the player
-   the narration is about.
-7. **Closing.** End on the main player in a shot that reflects the outcome, triumphant or
-   reflective (e.g. a fist pump after a win, a quiet walk off after a loss).
+   graphic is the visual, full-screen with no clip underneath.
+4. **Aggregate stats and trends.** Prefer the named player doing the relevant action (e.g.
+   serving for an ace-rate stat). Representative footage is acceptable for stats spanning
+   many matches.
+5. **Pressure or momentum without a specific point.** Prefer a reaction or close-up of the
+   player the narration is about.
+6. **Trophy and title beats.** Alternate winning moments and trophy lift/celebration shots
+   across beats; do not use the same type every time.
+7. **List sentences.** When one sentence names several tournaments or opponents, hold one
+   clip across the whole list; do not cut per item.
+8. **Historical benchmarks.** Use era footage if it exists in the catalog. If it does not,
+   leave the slot empty for manual editing; never substitute a current clip of a different
+   player or era.
+9. **Injury and absence.** When the narration is about a player being sidelined, recovering,
+   or missing an event, leave the slot empty for manual editing. Never show the absent player
+   in triumphant action, and do not substitute a generic clip.
+10. **Closing.** End on the main player in a shot that reflects the outcome, triumphant or
+    reflective (e.g. a fist pump after a win, a quiet walk off after a loss).
+
+## Tone, variety, and priorities
+
+- Match the section's archetype and emotional register (e.g. relentless, systemic,
+  safe/methodical, volatile/chaotic; prosecution vs defense), even when a tonally-off clip
+  matches the named entities slightly better.
+- Prefer a fresh clip over reusing a clip from earlier in the video, even if the repeat is
+  the better match. Adjacent repeats are never acceptable.
+- Fragment sentences ("Aces are the headline." "Six.") are rhetorical beats, not clip beats;
+  keep them under the neighboring sentence's clip.
+- Priority order: player identity first, then event/trophy context, then tone. Stroke and
+  surface matter only when the beat or the video's topic is about a shot (e.g. a serve video:
+  serve, serve-plus-one, double fault, and return footage are distinct and should match
+  literally).
+- When no good match exists for an ordinary beat, prefer a subject close-up/reaction over a
+  wrong-player or wrong-era action clip, and flag the beat as needing a clip rather than
+  silently filling it.
