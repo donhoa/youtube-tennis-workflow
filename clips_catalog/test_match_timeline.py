@@ -301,7 +301,7 @@ class TimelineMatcherTests(unittest.TestCase):
         self.assertEqual(DEFAULT_CATALOG, args.catalog)
         self.assertEqual("timeline_plan.json", args.plan_out)
         self.assertEqual(DEFAULT_LUA_OUT, args.lua_out)
-        self.assertEqual("sample", args.candidate_mode)
+        self.assertEqual("all", args.candidate_mode)
         self.assertEqual("all", parse_args(["--script", "script.md", "--all"]).candidate_mode)
         self.assertEqual("sample", parse_args(["--script", "script.md", "--sample"]).candidate_mode)
         with patch("sys.stderr"):
@@ -401,7 +401,7 @@ class TimelineMatcherTests(unittest.TestCase):
         self.assertIn("identical consecutive stroke tag: -2", same["penalties"])
         self.assertIn("identical consecutive angle tag (wide-shot): -2", same["penalties"])
 
-    def test_resolve_low_score_fallback_prefers_player_then_tagged_reaction(self):
+    def test_resolve_low_score_does_not_prefer_generic_reaction(self):
         def candidate(clip_id, players=(), tags=(), tokens=()):
             return {
                 "clip_id": clip_id,
@@ -430,15 +430,13 @@ class TimelineMatcherTests(unittest.TestCase):
             history,
         )
         self.assertEqual("sinner", player_ranked[0]["candidate"]["clip_id"])
-        self.assertTrue(any("matching player clip" in item for item in player_ranked[0]["penalties"]))
 
         broll_ranked = _rank_resolve_candidates(
             "An abstract statistic.",
             [candidate("ordinary"), candidate("reaction", tags=("reaction",))],
             [],
         )
-        self.assertEqual("reaction", broll_ranked[0]["candidate"]["clip_id"])
-        self.assertTrue(any("tagged B-roll/reaction" in item for item in broll_ranked[0]["penalties"]))
+        self.assertEqual("ordinary", broll_ranked[0]["candidate"]["clip_id"])
 
     def test_resolve_plan_has_exact_ordered_row_shape_and_is_written_before_lua(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -588,6 +586,184 @@ class TimelineMatcherTests(unittest.TestCase):
         script.write_text(script_text, encoding="utf-8")
         candidates, missing = load_resolve_candidates(catalog, media_root, "all")
         return build_resolve_plan(script_text, candidates, missing, script, media_root, "all")
+
+    def test_resolve_prefers_clip_that_fits_estimated_beat_duration(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-long", "relative_path": "long.mp4", "players": ["jannik-sinner"], "duration_sec": 30},
+                {"clip_id": "b-short", "relative_path": "short.mp4", "players": ["jannik-sinner"], "duration_sec": 1},
+                {"clip_id": "z-fit", "relative_path": "fit.mp4", "players": ["jannik-sinner"], "duration_sec": 4},
+            ], "Sinner calmly explains how this match changed his entire career.")
+            self.assertEqual("z-fit", plan["beats"][0]["clip_id"])
+            self.assertEqual(4.0, plan["beats"][0].get("target_duration_sec"))
+
+    def test_explicit_player_and_event_conflicts_lose_to_matching_player(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "wrong", "relative_path": "wrong.mp4", "players": ["jannik-sinner"],
+                 "grand_slam": "slam-wimbledon", "court_surface": ["court-grass"], "year": 2022,
+                 "description": "A trophy title win on the court."},
+                {"clip_id": "correct", "relative_path": "correct.mp4", "players": ["carlos-alcaraz"]},
+            ], "Alcaraz wins the title on clay at Roland Garros in 2024.")
+            self.assertEqual("correct", plan["beats"][0]["clip_id"])
+
+    def test_explicit_conflicts_are_worse_than_unknown_metadata(self):
+        cases = [
+            ("Alcaraz wins.", {"players": ["jannik-sinner"]}),
+            ("A clay court match.", {"court_surface": ["court-grass"]}),
+            ("A Roland Garros match.", {"grand_slam": "slam-wimbledon"}),
+            ("The 2024 match.", {"year": 2022}),
+        ]
+        for beat, metadata in cases:
+            with self.subTest(beat=beat), tempfile.TemporaryDirectory() as temp_dir:
+                plan = self._plan_for(Path(temp_dir), [
+                    {"clip_id": "a-conflict", "relative_path": "wrong.mp4", **metadata},
+                    {"clip_id": "z-unknown", "relative_path": "unknown.mp4"},
+                ], beat)
+                self.assertEqual("z-unknown", plan["beats"][0]["clip_id"])
+
+    def test_surface_conflict_is_found_after_indoor_tag(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-grass", "relative_path": "grass.mp4",
+                 "court_surface": ["court-indoor", "court-grass"]},
+                {"clip_id": "z-unknown", "relative_path": "unknown.mp4"},
+            ], "A clay court match.")
+            self.assertEqual("z-unknown", plan["beats"][0]["clip_id"])
+
+    def test_return_of_serve_description_does_not_create_serve_stroke(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [{
+                "clip_id": "return", "relative_path": "return.mp4",
+                "actions": ["shot-return"], "description": "A return of serve.",
+            }])
+            candidates, _ = load_resolve_candidates(catalog, media_root, "all")
+            self.assertEqual({"return"}, candidates[0]["strokes"])
+
+    def test_learned_player_alias_is_recognized_in_script(self):
+        self.assertIn("auger-aliassime", beat_features("Aliassime hits a forehand.")["entities"])
+
+    def test_multiword_player_alias_accepts_spaces(self):
+        self.assertIn("alex-de-minaur", beat_features("De Minaur wins.")["entities"])
+
+    def test_discarded_clip_is_not_a_candidate_even_if_file_exists(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {"clip_id": "trash", "relative_path": "trash.mp4", "discarded": True},
+                {"clip_id": "keep", "relative_path": "keep.mp4"},
+            ])
+            candidates, _ = load_resolve_candidates(catalog, media_root, "all")
+            self.assertEqual(["keep"], [candidate["clip_id"] for candidate in candidates])
+
+    def test_low_score_plan_explicitly_flags_no_good_match(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "generic", "relative_path": "generic.mp4", "keywords": ["b-roll"]},
+            ], "An abstract statistic.")
+            self.assertTrue(any("no good match" in note for note in plan["beats"][0]["penalties_applied"]))
+
+    def test_quality_flags_penalize_uncertain_clips(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-uncertain", "relative_path": "uncertain.mp4",
+                 "metadata": {"players": ["jannik-sinner"], "confidence": "low", "needs_review": True}},
+                {"clip_id": "z-clean", "relative_path": "clean.mp4",
+                 "metadata": {"players": ["jannik-sinner"], "confidence": "high", "needs_review": False}},
+            ], "Sinner plays a match.")
+            self.assertEqual("z-clean", plan["beats"][0]["clip_id"])
+
+    def test_matching_year_is_preferred_over_unknown_year(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-unknown", "relative_path": "unknown.mp4"},
+                {"clip_id": "z-year", "relative_path": "year.mp4", "metadata": {"year": 2024}},
+            ], "The 2024 match.")
+            self.assertEqual("z-year", plan["beats"][0]["clip_id"])
+
+    def test_first_beat_prefers_structured_cinematic_hook(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-plain", "relative_path": "plain.mp4"},
+                {"clip_id": "z-cinematic", "relative_path": "cinematic.mp4",
+                 "metadata": {"cinematic": True}},
+            ], "A surprising moment.")
+            self.assertEqual("z-cinematic", plan["beats"][0]["clip_id"])
+
+    def test_explicit_energy_and_slow_motion_use_structured_metadata(self):
+        cases = [
+            ("An intense point.", {"pacing": "fast-pace", "is_quick_cuts": True}),
+            ("A slow motion point.", {"format": "slowmo"}),
+        ]
+        for beat, metadata in cases:
+            with self.subTest(beat=beat), tempfile.TemporaryDirectory() as temp_dir:
+                plan = self._plan_for(Path(temp_dir), [
+                    {"clip_id": "a-plain", "relative_path": "plain.mp4"},
+                    {"clip_id": "z-fit", "relative_path": "fit.mp4", "metadata": metadata},
+                ], beat)
+                self.assertEqual("z-fit", plan["beats"][0]["clip_id"])
+
+    def test_scarce_player_stroke_clip_is_reserved_for_later_beat(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "a-backhand", "relative_path": "one.mp4",
+                 "players": ["jannik-sinner"], "actions": ["shot-backhand"]},
+                {"clip_id": "z-general", "relative_path": "two.mp4",
+                 "players": ["jannik-sinner"], "actions": ["rally"]},
+            ], "Sinner plays a point. Sinner hits a backhand.")
+            self.assertEqual(["z-general", "a-backhand"], [row["clip_id"] for row in plan["beats"]])
+
+    def test_old_clip_reuse_is_penalized_beyond_recent_history(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [
+                {"clip_id": "a-used", "relative_path": "used.mp4"},
+                {"clip_id": "z-fresh", "relative_path": "fresh.mp4"},
+            ])
+            candidates, _ = load_resolve_candidates(catalog, media_root, "all")
+            history = [{"clip_id": "a-used"}] + [{"clip_id": f"other-{n}"} for n in range(4)]
+            ranked = _rank_resolve_candidates("A neutral point.", candidates, history)
+            self.assertEqual("z-fresh", ranked[0]["candidate"]["clip_id"])
+
+    def test_legacy_scoring_penalizes_wrong_named_player(self):
+        clips = []
+        for path, player in (("/tmp/a.mp4", "jannik-sinner"), ("/tmp/z.mp4", "")):
+            clip = {
+                "file_path": path, "duration_sec": 4.0, "source_frames": 96,
+                "description": "", "keywords": [], "players": [player] if player else [],
+                "year": None, "grand_slam": None, "actions": [],
+            }
+            clip["features"] = clip_features(clip)
+            clips.append(clip)
+        self.assertEqual("/tmp/z.mp4", score_candidates("Alcaraz plays.", 2.0, clips, {})[0]["file_path"])
+
+    def test_legacy_features_do_not_infer_serve_from_return_description(self):
+        features = clip_features({
+            "description": "A return of serve.", "keywords": [], "players": [],
+            "actions": ["shot-return"], "year": None, "grand_slam": None,
+        })
+        self.assertIn("shot-return", features["actions"])
+        self.assertNotIn("shot-serve", features["actions"])
+
+    def test_approved_plan_preserves_trim_when_generating_lua(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media = root / "clip.mp4"
+            media.touch()
+            row = self._plan_row(media, description=None, target_duration_sec=4.0, duration_sec=10.0)
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({"beats": [row]}), encoding="utf-8")
+            output = root / "timeline.lua"
+            self.assertEqual(0, main([
+                "--from-plan", str(plan_path), "--media-root", str(root), "--lua-out", str(output),
+            ]))
+            lua = output.read_text(encoding="utf-8")
+            self.assertIn("targetDuration = 4.0", lua)
+            self.assertIn("sourceDuration = 10.0", lua)
+            self.assertIn('GetClipProperty("FPS")', lua)
+            self.assertIn("startFrame = ", lua)
+            self.assertIn("endFrame = ", lua)
 
     def test_plan_row_description_comes_from_selected_catalog_record(self):
         with tempfile.TemporaryDirectory() as temp_dir:

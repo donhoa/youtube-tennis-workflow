@@ -317,7 +317,10 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
         new_rows = []
         rejected = None
         for row in section_rows:
-            item = mt.score_clip_for_beat(row["beat_text"], verdict["choices"][row["beat_index"]], candidates, history)
+            item = mt.score_clip_for_beat(
+                row["beat_text"], verdict["choices"][row["beat_index"]], candidates, history,
+                is_hook=row["beat_index"] == 1,
+            )
             if item is None:
                 rejected = "adjacent_repeat"
                 break

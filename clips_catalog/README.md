@@ -96,9 +96,13 @@ python3 clips_catalog/match_timeline.py \
   --sample
 ```
 
-By default, and with `--sample`, matching uses these stable IDs in order: `TEN-000014`, `TEN-000011`, `TEN-000003`, `TEN-000013`, `TEN-000016`, and `TEN-000018`. Use `--all` to explicitly use every usable catalog clip instead. It does not silently substitute other clips when the fixed sample is incomplete; missing IDs and files are recorded in the plan audit. Matching considers player names, stroke/action signals, tournament and surface terms, and keyword overlap. Repeating the same `clip_id` in adjacent beats is blocked. Recent repeats receive a recency-decaying penalty across the last four selections; surface and tournament streaks and identical consecutive stroke/angle tags are also penalized. Low-scoring beats prefer player-matched clips or tagged B-roll/reaction footage.
+By default, or with `--all`, matching uses every usable, non-discarded catalog clip. `--sample` selects the stable IDs `TEN-000014`, `TEN-000011`, `TEN-000003`, `TEN-000013`, `TEN-000016`, and `TEN-000018` in that order. Missing IDs and files are recorded in the plan audit; no other clips are substituted into the sample. Matching uses the shared built-in and learned player aliases, structured actions for strokes, tournament, surface, year, quality flags, pacing and keyword overlap. Explicit player, surface, tournament and year conflicts are penalized; unknown metadata is not treated as a conflict. The documented cinematic-hook preference is applied to the first beat.
 
-The plan is written before the Lua output and is the QA handoff. Each beat row contains `beat_index`, `beat_text`, `clip_id`, `resolved_path`, `player`, `stroke`, `tournament`, `surface`, `duration_sec`, `match_score`, `penalties_applied`, `exists_on_disk`, and `description`; missing catalog entries are listed separately under `missing_candidates`. `description` is the selected catalog clip's description (JSON `null` when missing or empty, and on unresolved rows). It is informational QA context only: it appears in `timeline_plan.json` and is never written to the Lua script, used for scoring, or changed in the catalog. If a beat has no usable selection, the plan is still written with an unresolved row and no Lua file is generated. The default Lua destination is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`.
+Repeating a `clip_id` in adjacent beats is blocked. Recent repeats receive a recency-decaying penalty across the last four selections, and older uses also incur a penalty; there is no whole-video reuse cap. Surface and tournament streaks and identical consecutive stroke/angle tags are also penalized. When there is a comparably scored alternative, a clip uniquely matching a later player-and-stroke beat is reserved. A selection scoring below 6 is explicitly flagged in `penalties_applied` as "no good match — needs a clip or a script tweak", rather than silently preferring generic footage.
+
+The plan is written before the Lua output and is the QA handoff. Each beat row contains `beat_index`, `beat_text`, `clip_id`, `resolved_path`, `player`, `stroke`, `tournament`, `surface`, `duration_sec`, `target_duration_sec`, `match_score`, `penalties_applied`, `exists_on_disk`, and `description`; missing catalog entries are listed separately under `missing_candidates`. `description` is the selected catalog clip's description (JSON `null` when missing or empty, and on unresolved rows); it is used for text and intent matching and appears in the plan, but is not written to Lua or changed in the catalog. If a beat has no usable selection, the plan is still written with an unresolved row and no Lua file is generated. The default Lua destination is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`.
+
+Resolve beat duration is estimated from word count at 150 words per minute, with a one-second minimum; it is not synchronized to voiceover timestamps. Clips shorter than the estimate or much longer than it are penalized. When source duration is known, Lua converts the target to source frames using Resolve's clip FPS, leaving up to a quarter-second source handle before the in-point when space permits. A source shorter than the target is appended only for its available duration; it is not looped. Missing source duration produces a warning and an untrimmed append; unavailable source FPS produces a failure instead of guessing. Verify timing in Resolve, particularly with mixed frame rates. When manually swapping a clip in the plan, also update its `duration_sec`.
 
 After reviewing or swapping clip IDs and paths in the plan, regenerate Lua without reading the script or rerunning matching:
 
@@ -109,7 +113,7 @@ python3 clips_catalog/match_timeline.py \
   --lua-out /tmp/approved_tennis_timeline.lua
 ```
 
-`--from-plan` accepts older plans without `description` (treated as `null`); if present it must be a string or `null`, and any other unexpected field is rejected. It validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
+`--from-plan` accepts older plans without `description` or `target_duration_sec`; older rows without timing are appended untrimmed. If present, `description` must be a string or `null`, `target_duration_sec` must be positive, and any other unexpected field is rejected. It validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
 
 ### AI section review (second phase)
 
@@ -117,8 +121,8 @@ After deterministic matching, every normal run (`--script`) sends the full scrip
 
 - Model: `gemini-3.5-flash-lite` (override with `TIMELINE_AI_MODEL`); key from `GEMINI_API_KEY`.
 - Bounds: 1 attempt plus 2 retries (3 attempts), 60 s timeout each, 2 s then 4 s backoff; at most 400 catalog clips / 300 KB per section payload (larger sections fall back). No video bytes are sent.
-- Preferences live in the project-root `clip_selection_rules.md` (not overridable) and feed the AI prompt only.
-- The plan gets a top-level `ai_review` block (status, model, per-section status, fallback reasons, deterministic scores and deltas, source script SHA-256). Beat rows are unchanged, `--from-plan` ignores `ai_review`, and Lua never contains AI metadata.
+- Preferences live in the project-root `clip_selection_rules.md` (not overridable) and feed the AI prompt; the documented cinematic-hook preference is also reflected in deterministic scoring.
+- The plan gets a top-level `ai_review` block (status, model, per-section status, fallback reasons, deterministic scores and deltas, source script SHA-256). AI-selected beats use the same row schema, `--from-plan` ignores `ai_review`, and Lua never contains AI metadata.
 
 Re-run only the AI phase for a saved plan:
 
@@ -129,7 +133,7 @@ python3 clips_catalog/match_timeline.py --ai-review-plan timeline_plan.json \
 
 `--ai-review-plan` reads the plan's `source_script` (it must exist and match the recorded hash), rebuilds a fresh deterministic baseline from that script and the current catalog (never from previously AI-applied rows), then runs AI and writes the plan and Lua. The plan records its `catalog` path (top-level, like `media_root`) and the rerun defaults to it; plans without one require an explicit `--catalog`, and an explicit `--catalog` always wins. The plan's media root and selection mode are used unless `--media-root` / `--sample` / `--all` is given. It cannot be combined with `--from-plan`, `--script`, `--audio-dir`, `--review` or `--include-audio`.
 
-Deterministic ranking also uses beat intent (cinematic, trophy, close-up, statistics, negations such as "not a close-up") against clip keywords and descriptions, and penalizes a third consecutive clip of the same player when the beat does not name them.
+Deterministic ranking also uses beat intent (cinematic, trophy, close-up, statistics, negations such as "not a close-up") against clip keywords and descriptions, and penalizes a third consecutive clip of the same player when the beat does not name them. The legacy FCPXML and standalone Resolve matchers share player aliases, structured-stroke derivation and mismatch penalties, but retain their own selection and output behavior.
 
 ## FCPXML draft timeline matching
 
