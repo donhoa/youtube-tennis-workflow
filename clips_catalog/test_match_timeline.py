@@ -1,4 +1,6 @@
+import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +8,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
+from clips_catalog import clip_intent
+from clips_catalog.test_ai_section_review import SCRIPT as AI_SCRIPT, World, proposal_for
 from clips_catalog.match_timeline import (
     DEFAULT_CATALOG,
     DEFAULT_LUA_OUT,
@@ -26,6 +30,7 @@ from clips_catalog.match_timeline import (
     parse_script,
     parse_args,
     probe_duration_sec,
+    _intent_adjustment,
     _rank_resolve_candidates,
     score_candidates,
     split_beats,
@@ -33,6 +38,12 @@ from clips_catalog.match_timeline import (
 
 
 class TimelineMatcherTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("GEMINI_API_KEY", None)
+
     def test_ffprobe_uses_local_path_and_keeps_exact_duration(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             wav = Path(temp_dir) / "01 voice.wav"
@@ -650,6 +661,236 @@ class TimelineMatcherTests(unittest.TestCase):
             saved = json.loads(plan_path.read_text(encoding="utf-8"))
             self.assertEqual("Distinctive catalog sentence.", saved["beats"][0]["description"])
             self.assertNotIn("Distinctive", lua_path.read_text(encoding="utf-8"))
+
+
+def _cand(clip_id, tags=(), description=None, player=None):
+    return {
+        "clip_id": clip_id, "resolved_path": f"/media/{clip_id}.mp4", "player": player,
+        "players": {player} if player else set(), "stroke": None, "strokes": set(),
+        "tournament": None, "description": description, "surface": None, "duration_sec": 4.0,
+        "tokens": set(), "angles": set(), "tags": set(tags),
+    }
+
+
+class IntentRankingTests(unittest.TestCase):
+    def test_keyword_intent_beats_description_intent(self):
+        keyword = _intent_adjustment("Show the trophy ceremony", _cand("a", tags={"trophy"}))[0]
+        described = _intent_adjustment("Show the trophy ceremony", _cand("b", description="The trophy"))[0]
+        self.assertEqual(clip_intent.POSITIVE_KEYWORD, keyword)
+        self.assertEqual(clip_intent.POSITIVE_DESCRIPTION, described)
+        ranked = _rank_resolve_candidates(
+            "Show the trophy ceremony", [_cand("b", tags={"forehand"}), _cand("a", tags={"trophy"})], []
+        )
+        self.assertEqual("a", ranked[0]["candidate"]["clip_id"])
+        self.assertGreaterEqual(ranked[0]["score"] - ranked[1]["score"], clip_intent.POSITIVE_KEYWORD)
+
+    def test_negative_intent_penalizes_excluded_type(self):
+        delta, notes = _intent_adjustment("A wide shot, not a close-up", _cand("a", tags={"close-up"}))
+        self.assertEqual(-clip_intent.NEGATIVE_PENALTY, delta)
+        self.assertIn("intent mismatch", notes[0])
+
+    def test_statistic_beat_avoids_reaction_only_clip(self):
+        delta, notes = _intent_adjustment("He won 14 titles", _cand("a", tags={"reaction", "close-up"}))
+        self.assertEqual(-clip_intent.MISMATCH_PENALTY, delta)
+        self.assertEqual([], _intent_adjustment("He won 14 titles", _cand("b", tags={"rally"}))[1])
+
+    def test_same_player_streak_penalty_only_when_player_not_named(self):
+        history = [_cand("x", player="p"), _cand("y", player="p")]
+        ranked = _rank_resolve_candidates("An abstract idea", [_cand("z", player="p")], history)
+        self.assertTrue(any("same-player streak" in note for note in ranked[0]["penalties"]))
+        named = _rank_resolve_candidates(
+            "Sinner ponders", [{**_cand("z", player="jannik-sinner"), "players": {"jannik-sinner"}}],
+            [_cand("x", player="jannik-sinner"), _cand("y", player="jannik-sinner")],
+        )
+        self.assertFalse(any("same-player streak" in note for note in named[0]["penalties"]))
+
+    def test_ranking_is_deterministic_stable_and_offline(self):
+        candidates = [_cand("b"), _cand("a"), _cand("c")]
+        with patch.dict(os.environ, {}, clear=True):
+            first = _rank_resolve_candidates("Abstract thought", candidates, [])
+            second = _rank_resolve_candidates("Abstract thought", candidates, [])
+        self.assertEqual([i["candidate"]["clip_id"] for i in first], [i["candidate"]["clip_id"] for i in second])
+        self.assertEqual(["a", "b", "c"], sorted(i["candidate"]["clip_id"] for i in first))
+
+    def test_no_adjacent_repeat_across_plan_and_schema_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            plan, _ = World(Path(temp)).build()
+        ids = [row["clip_id"] for row in plan["beats"]]
+        self.assertTrue(all(a != b for a, b in zip(ids, ids[1:])))
+        self.assertTrue(all(set(row) == set(RESOLVE_PLAN_FIELDS) for row in plan["beats"]))
+
+
+class AiReviewFlowTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("GEMINI_API_KEY", None)
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.world = World(self.root)
+        self.plan_path = self.root / "plan.json"
+        self.lua_path = self.root / "t.lua"
+        patcher = patch("clips_catalog.ai_section_review.time.sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_main(self, *extra, hook=None, script=True):
+        argv = ["--catalog", str(self.world.catalog), "--media-root", str(self.world.media_root),
+                "--plan-out", str(self.plan_path), "--lua-out", str(self.lua_path)]
+        if script:
+            argv = ["--script", str(self.world.script_path), "--all", *argv]
+        with patch("sys.stderr", new_callable=io.StringIO):
+            return main([*argv, *extra], ai_hook=hook)
+
+    def good_hook(self):
+        plan, _ = self.world.build()
+        mapping = self.world.valid_choices(plan)
+        return lambda payload, model: proposal_for(payload, mapping)
+
+    def test_normal_run_writes_ai_review_before_lua(self):
+        def check(rows, output):
+            self.assertTrue(self.plan_path.is_file())
+            self.assertIn("ai_review", json.loads(self.plan_path.read_text(encoding="utf-8")))
+
+        with patch("clips_catalog.match_timeline.write_resolve_lua", side_effect=check):
+            self.assertEqual(0, self.run_main(hook=self.good_hook()))
+        saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual("applied", saved["ai_review"]["status"])
+        self.assertEqual(1, saved["version"])
+
+    def test_ai_failure_still_exits_zero_with_deterministic_rows(self):
+        def failing(payload, model):
+            raise RuntimeError("boom")
+
+        self.assertEqual(0, self.run_main(hook=failing))
+        saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        baseline, _ = self.world.build()
+        self.assertEqual(baseline["beats"], saved["beats"])
+        self.assertEqual("failed", saved["ai_review"]["status"])
+
+    def test_no_key_and_no_hook_falls_back_with_missing_credentials(self):
+        self.assertEqual(0, self.run_main())
+        saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual("missing_credentials", saved["ai_review"]["sections"][0]["error_category"])
+
+    def test_there_is_no_ai_opt_out_flag(self):
+        with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            parse_args(["--script", "a.md", "--no-ai"])
+
+    def write_saved_plan(self, **overrides):
+        plan, _ = self.world.build()
+        mapping = self.world.valid_choices(plan)
+        self.run_main(hook=lambda p, m: proposal_for(p, mapping))
+        saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        saved.update(overrides)
+        self.plan_path.write_text(json.dumps(saved), encoding="utf-8")
+        self.lua_path.unlink()
+        return saved
+
+    def test_rerun_uses_fresh_deterministic_baseline_not_saved_ai_rows(self):
+        saved = self.write_saved_plan()
+        baseline, _ = self.world.build()
+        self.assertNotEqual(baseline["beats"], saved["beats"])
+        out = self.root / "new.json"
+
+        def failing(payload, model):
+            raise RuntimeError("down")
+
+        with patch("sys.stderr", new_callable=io.StringIO):
+            code = main(["--ai-review-plan", str(self.plan_path), "--catalog", str(self.world.catalog),
+                         "--plan-out", str(out), "--lua-out", str(self.lua_path)], ai_hook=failing)
+        self.assertEqual(0, code)
+        rerun = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(baseline["beats"], rerun["beats"])
+        self.assertEqual("failed", rerun["ai_review"]["status"])
+        self.assertTrue(self.lua_path.is_file())
+        self.assertEqual(saved["beats"], json.loads(self.plan_path.read_text(encoding="utf-8"))["beats"])
+
+    def rerun(self, *extra, hook=None):
+        with patch("sys.stderr", new_callable=io.StringIO):
+            return main(["--ai-review-plan", str(self.plan_path), "--catalog", str(self.world.catalog),
+                         "--plan-out", str(self.root / "out.json"), "--lua-out", str(self.lua_path), *extra],
+                        ai_hook=hook)
+
+    def test_rerun_success_overwrites_only_when_same_path(self):
+        self.write_saved_plan()
+        self.assertEqual(0, self.rerun(hook=self.good_hook()))
+        self.assertEqual("applied", json.loads((self.root / "out.json").read_text())["ai_review"]["status"])
+        before = self.plan_path.read_text()
+        self.assertEqual(before, self.plan_path.read_text())
+        self.lua_path.unlink()
+        self.assertEqual(0, self.rerun("--plan-out", str(self.plan_path), hook=self.good_hook()))
+
+    def test_rerun_refuses_changed_or_missing_script_and_writes_nothing(self):
+        self.write_saved_plan()
+        self.world.script_path.write_text(AI_SCRIPT + "Another beat.\n", encoding="utf-8")
+        self.assertEqual(2, self.rerun(hook=self.good_hook()))
+        self.assertFalse((self.root / "out.json").exists() or self.lua_path.exists())
+        self.world.script_path.unlink()
+        self.assertEqual(2, self.rerun(hook=self.good_hook()))
+        self.assertFalse((self.root / "out.json").exists() or self.lua_path.exists())
+
+    def test_rerun_accepts_plan_without_ai_review_and_honors_overrides(self):
+        saved = self.write_saved_plan()
+        del saved["ai_review"]
+        self.plan_path.write_text(json.dumps(saved), encoding="utf-8")
+        self.world.script_path.write_text(AI_SCRIPT, encoding="utf-8")
+        self.assertEqual(0, self.rerun("--all", hook=self.good_hook()))
+        out = json.loads((self.root / "out.json").read_text())
+        self.assertEqual("all", out["selection_mode"])
+
+    def test_rerun_defaults_to_recorded_catalog_and_override_wins(self):
+        saved = self.write_saved_plan()
+        self.assertEqual(str(self.world.catalog.resolve()), saved["catalog"])
+        out = self.root / "out.json"
+        with patch("sys.stderr", new_callable=io.StringIO):
+            code = main(["--ai-review-plan", str(self.plan_path), "--plan-out", str(out),
+                         "--lua-out", str(self.lua_path)], ai_hook=self.good_hook())
+        self.assertEqual(0, code)
+        self.assertEqual(saved["catalog"], json.loads(out.read_text())["catalog"])
+        other = self.root / "other.json"
+        other.write_bytes(self.world.catalog.read_bytes())
+        with patch("sys.stderr", new_callable=io.StringIO):
+            main(["--ai-review-plan", str(self.plan_path), "--catalog", str(other), "--plan-out", str(out),
+                  "--lua-out", str(self.lua_path)], ai_hook=self.good_hook())
+        self.assertEqual(str(other.resolve()), json.loads(out.read_text())["catalog"])
+
+    def test_rerun_requires_catalog_when_plan_lacks_one(self):
+        saved = self.write_saved_plan()
+        del saved["catalog"]
+        self.plan_path.write_text(json.dumps(saved), encoding="utf-8")
+        out = self.root / "out.json"
+        with patch("sys.stderr", new_callable=io.StringIO):
+            code = main(["--ai-review-plan", str(self.plan_path), "--plan-out", str(out),
+                         "--lua-out", str(self.lua_path)], ai_hook=self.good_hook())
+        self.assertEqual(2, code)
+        self.assertFalse(out.exists())
+
+    def test_rerun_cannot_combine_with_from_plan(self):
+        with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            parse_args(["--ai-review-plan", "a.json", "--from-plan", "b.json"])
+
+    def test_from_plan_and_lua_ignore_ai_review_block(self):
+        saved = self.write_saved_plan()
+        saved["ai_review"]["sections"][0]["ai_choices"][0]["rationale"] = "SENTINEL-RATIONALE"
+        with_block = self.root / "with.json"
+        without = self.root / "without.json"
+        with_block.write_text(json.dumps(saved), encoding="utf-8")
+        legacy = {key: value for key, value in saved.items() if key != "ai_review"}
+        for row in legacy["beats"]:
+            row.pop("description")
+        without.write_text(json.dumps(legacy), encoding="utf-8")
+        outputs = []
+        for plan in (with_block, without):
+            lua = self.root / f"{plan.stem}.lua"
+            with patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(0, main(["--from-plan", str(plan), "--media-root", str(self.world.media_root),
+                                          "--lua-out", str(lua)]))
+            outputs.append(lua.read_text(encoding="utf-8"))
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertNotIn("SENTINEL", outputs[0])
 
 
 if __name__ == "__main__":

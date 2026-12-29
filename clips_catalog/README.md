@@ -111,6 +111,26 @@ python3 clips_catalog/match_timeline.py \
 
 `--from-plan` accepts older plans without `description` (treated as `null`); if present it must be a string or `null`, and any other unexpected field is rejected. It validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
 
+### AI section review (second phase)
+
+After deterministic matching, every normal run (`--script`) sends the full script as pacing/story context plus one section at a time to Gemini, which proposes clips for that section. Proposals are validated (same section, every beat once with unchanged text, known catalog clip, safe path inside the media root, file exists, no adjacent repeats including across section boundaries). A valid proposal is accepted even when its deterministic score is lower; the rescored delta is recorded. An invalid proposal, API failure, or a missing `GEMINI_API_KEY` keeps that section's deterministic rows and the run still exits 0. There is no opt-out flag.
+
+- Model: `gemini-3.5-flash-lite` (override with `TIMELINE_AI_MODEL`); key from `GEMINI_API_KEY`.
+- Bounds: 1 attempt plus 2 retries (3 attempts), 60 s timeout each, 2 s then 4 s backoff; at most 400 catalog clips / 300 KB per section payload (larger sections fall back). No video bytes are sent.
+- Preferences live in the project-root `clip_selection_rules.md` (not overridable) and feed the AI prompt only.
+- The plan gets a top-level `ai_review` block (status, model, per-section status, fallback reasons, deterministic scores and deltas, source script SHA-256). Beat rows are unchanged, `--from-plan` ignores `ai_review`, and Lua never contains AI metadata.
+
+Re-run only the AI phase for a saved plan:
+
+```bash
+python3 clips_catalog/match_timeline.py --ai-review-plan timeline_plan.json \
+  --plan-out timeline_plan.json --lua-out /tmp/build_tennis_timeline.lua
+```
+
+`--ai-review-plan` reads the plan's `source_script` (it must exist and match the recorded hash), rebuilds a fresh deterministic baseline from that script and the current catalog (never from previously AI-applied rows), then runs AI and writes the plan and Lua. The plan records its `catalog` path (top-level, like `media_root`) and the rerun defaults to it; plans without one require an explicit `--catalog`, and an explicit `--catalog` always wins. The plan's media root and selection mode are used unless `--media-root` / `--sample` / `--all` is given. It cannot be combined with `--from-plan`, `--script`, `--audio-dir`, `--review` or `--include-audio`.
+
+Deterministic ranking also uses beat intent (cinematic, trophy, close-up, statistics, negations such as "not a close-up") against clip keywords and descriptions, and penalizes a third consecutive clip of the same player when the beat does not name them.
+
 ## FCPXML draft timeline matching
 
 The earlier voiceover/FCPXML workflow remains available by supplying `--audio-dir`. WAVs are paired to script sections by leading numeric prefixes when possible, then by sorted order. A section/audio count mismatch is reported and stops output generation so content cannot be silently dropped. WAV durations are read locally with `ffprobe`; install FFmpeg before running.
