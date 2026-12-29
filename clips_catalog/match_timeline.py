@@ -42,7 +42,10 @@ RESOLVE_PLAN_FIELDS = (
     "match_score",
     "penalties_applied",
     "exists_on_disk",
+    "description",
 )
+# Plans written before `description` existed remain valid input for --from-plan.
+LEGACY_RESOLVE_PLAN_FIELDS = tuple(f for f in RESOLVE_PLAN_FIELDS if f != "description")
 PLAYER_ALIASES = {
     "sinner": "jannik-sinner",
     "alcaraz": "carlos-alcaraz",
@@ -1028,6 +1031,7 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
         "stroke": strokes[0] if strokes else None,
         "strokes": set(strokes),
         "tournament": _first_metadata_text(record, "tournament", "grand_slam"),
+        "description": description or None,
         "surface": surface,
         "duration_sec": duration,
         "tokens": text_features["tokens"],
@@ -1199,6 +1203,7 @@ def _empty_plan_row(index: int, text: str, reason: str) -> dict:
         "match_score": 0,
         "penalties_applied": [reason],
         "exists_on_disk": False,
+        "description": None,
     }
 
 
@@ -1235,6 +1240,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
             "match_score": round(choice["score"], 3),
             "penalties_applied": choice["penalties"],
             "exists_on_disk": Path(candidate["resolved_path"]).is_file(),
+            "description": candidate.get("description"),
         }
         rows.append(row)
         history.append(candidate)
@@ -1249,7 +1255,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
 
 
 def _validate_plan_row(row, index: int) -> dict:
-    if not isinstance(row, dict) or set(row) != set(RESOLVE_PLAN_FIELDS):
+    if not isinstance(row, dict) or set(row) not in (set(RESOLVE_PLAN_FIELDS), set(LEGACY_RESOLVE_PLAN_FIELDS)):
         raise ValueError(
             f"Plan row {index} must be an object with exactly these fields: "
             + ", ".join(RESOLVE_PLAN_FIELDS)
@@ -1282,6 +1288,8 @@ def _validate_plan_row(row, index: int) -> dict:
         raise ValueError(f"Plan row {index} has invalid penalties_applied.")
     if not isinstance(row["exists_on_disk"], bool):
         raise ValueError(f"Plan row {index} has an invalid exists_on_disk.")
+    if row.get("description") is not None and not isinstance(row["description"], str):
+        raise ValueError(f"Plan row {index} has an invalid description.")
     return row
 
 

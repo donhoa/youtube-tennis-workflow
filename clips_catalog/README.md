@@ -98,7 +98,7 @@ python3 clips_catalog/match_timeline.py \
 
 By default, and with `--sample`, matching uses these stable IDs in order: `TEN-000014`, `TEN-000011`, `TEN-000003`, `TEN-000013`, `TEN-000016`, and `TEN-000018`. Use `--all` to explicitly use every usable catalog clip instead. It does not silently substitute other clips when the fixed sample is incomplete; missing IDs and files are recorded in the plan audit. Matching considers player names, stroke/action signals, tournament and surface terms, and keyword overlap. Repeating the same `clip_id` in adjacent beats is blocked. Recent repeats receive a recency-decaying penalty across the last four selections; surface and tournament streaks and identical consecutive stroke/angle tags are also penalized. Low-scoring beats prefer player-matched clips or tagged B-roll/reaction footage.
 
-The plan is written before the Lua output and is the QA handoff. Each beat row contains `beat_index`, `beat_text`, `clip_id`, `resolved_path`, `player`, `stroke`, `tournament`, `surface`, `duration_sec`, `match_score`, `penalties_applied`, and `exists_on_disk`; missing catalog entries are listed separately under `missing_candidates`. If a beat has no usable selection, the plan is still written with an unresolved row and no Lua file is generated. The default Lua destination is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`.
+The plan is written before the Lua output and is the QA handoff. Each beat row contains `beat_index`, `beat_text`, `clip_id`, `resolved_path`, `player`, `stroke`, `tournament`, `surface`, `duration_sec`, `match_score`, `penalties_applied`, `exists_on_disk`, and `description`; missing catalog entries are listed separately under `missing_candidates`. `description` is the selected catalog clip's description (JSON `null` when missing or empty, and on unresolved rows). It is informational QA context only: it appears in `timeline_plan.json` and is never written to the Lua script, used for scoring, or changed in the catalog. If a beat has no usable selection, the plan is still written with an unresolved row and no Lua file is generated. The default Lua destination is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`.
 
 After reviewing or swapping clip IDs and paths in the plan, regenerate Lua without reading the script or rerunning matching:
 
@@ -109,7 +109,7 @@ python3 clips_catalog/match_timeline.py \
   --lua-out /tmp/approved_tennis_timeline.lua
 ```
 
-`--from-plan` validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
+`--from-plan` accepts older plans without `description` (treated as `null`); if present it must be a string or `null`, and any other unexpected field is rejected. It validates every row and checks media paths against the selected media root. Missing files are explicitly warned about and excluded; no Lua is written if none of the approved rows points to an existing file. The Lua writer keeps the 24 fps, 1920x1080 Resolve setup, creates a new timeline, imports and appends clips, and logs import/append failures as `FAILED:`.
 
 ## FCPXML draft timeline matching
 

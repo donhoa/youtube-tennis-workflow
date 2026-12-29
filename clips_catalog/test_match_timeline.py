@@ -561,6 +561,96 @@ class TimelineMatcherTests(unittest.TestCase):
                 ]))
             self.assertFalse(lua_path.exists())
 
+    def _plan_row(self, path, **overrides):
+        row = {
+            "beat_index": 1, "beat_text": "Approved beat.", "clip_id": "TEN-000001",
+            "resolved_path": str(path), "player": None, "stroke": None, "tournament": None,
+            "surface": None, "duration_sec": 4.0, "match_score": 1.0,
+            "penalties_applied": [], "exists_on_disk": True,
+        }
+        row.update(overrides)
+        return row
+
+    def _plan_for(self, root, records, script_text="Sinner hits a forehand."):
+        catalog, media_root = self._resolve_catalog(root, records)
+        script = root / "script.md"
+        script.write_text(script_text, encoding="utf-8")
+        candidates, missing = load_resolve_candidates(catalog, media_root, "all")
+        return build_resolve_plan(script_text, candidates, missing, script, media_root, "all")
+
+    def test_plan_row_description_comes_from_selected_catalog_record(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [{
+                "clip_id": "TEN-000014", "relative_path": "sinner.mp4",
+                "players": ["jannik-sinner"], "keywords": ["shot-forehand"],
+                "description": "  Jannik Sinner hits a forehand.  ",
+            }])
+            self.assertEqual("Jannik Sinner hits a forehand.", plan["beats"][0]["description"])
+
+    def test_plan_row_description_is_null_when_missing_or_empty(self):
+        for extra in ({}, {"description": ""}, {"description": "   "}):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp_dir:
+                plan = self._plan_for(Path(temp_dir), [{
+                    "clip_id": "TEN-000014", "relative_path": "sinner.mp4",
+                    "players": ["jannik-sinner"], **extra,
+                }])
+                self.assertIn("description", plan["beats"][0])
+                self.assertIsNone(plan["beats"][0]["description"])
+
+    def test_unresolved_plan_row_has_null_description(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = self._plan_for(Path(temp_dir), [
+                {"clip_id": "TEN-000014", "relative_path": "missing.mp4", "exists": False,
+                 "description": "ignored"},
+            ])
+            self.assertIn("description", plan["beats"][0])
+            self.assertIsNone(plan["beats"][0]["description"])
+
+    def test_from_plan_accepts_legacy_null_and_string_description_but_not_other_types(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media_root = root / "02_Cataloged"
+            media_root.mkdir()
+            clip = media_root / "clip.mp4"
+            clip.touch()
+            lua_path = root / "timeline.lua"
+
+            def run(row):
+                plan_path = root / "p.json"
+                plan_path.write_text(json.dumps({"beats": [row]}), encoding="utf-8")
+                lua_path.unlink(missing_ok=True)
+                with patch("sys.stderr"):
+                    code = main(["--from-plan", str(plan_path), "--media-root", str(media_root),
+                                 "--lua-out", str(lua_path)])
+                return code
+
+            self.assertEqual(0, run(self._plan_row(clip)))
+            self.assertEqual(0, run(self._plan_row(clip, description=None)))
+            secret = "Unique description text"
+            self.assertEqual(0, run(self._plan_row(clip, description=secret)))
+            self.assertNotIn(secret, lua_path.read_text(encoding="utf-8"))
+            for bad in (5, ["x"], {"a": 1}, True):
+                self.assertEqual(2, run(self._plan_row(clip, description=bad)))
+                self.assertFalse(lua_path.exists())
+            self.assertEqual(2, run(self._plan_row(clip, extra_field=1)))
+
+    def test_generated_lua_does_not_include_description(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            catalog, media_root = self._resolve_catalog(root, [{
+                "clip_id": "TEN-000014", "relative_path": "sinner.mp4",
+                "players": ["jannik-sinner"], "description": "Distinctive catalog sentence.",
+            }])
+            script = root / "script.md"
+            script.write_text("Sinner hits a forehand.", encoding="utf-8")
+            plan_path, lua_path = root / "plan.json", root / "t.lua"
+            self.assertEqual(0, main(["--script", str(script), "--catalog", str(catalog),
+                                      "--media-root", str(media_root), "--all",
+                                      "--plan-out", str(plan_path), "--lua-out", str(lua_path)]))
+            saved = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual("Distinctive catalog sentence.", saved["beats"][0]["description"])
+            self.assertNotIn("Distinctive", lua_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
