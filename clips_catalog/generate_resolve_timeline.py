@@ -9,9 +9,9 @@ import sys
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .match_timeline import clip_features, parse_script, score_candidates, split_beats
+    from .match_timeline import _resolve_candidate, clip_features, parse_script, score_candidates, split_beats
 else:
-    from match_timeline import clip_features, parse_script, score_candidates, split_beats
+    from match_timeline import _resolve_candidate, clip_features, parse_script, score_candidates, split_beats
 
 
 DEFAULT_CATALOG = "clips_catalog/catalog.json"
@@ -155,6 +155,8 @@ def _candidate_from_record(record, index, media_path):
         "grand_slam": slam if isinstance(slam, str) else None,
         "players": [str(player) for player in players if isinstance(player, str)],
     }
+    scoring_record = {**record, "relative_path": str(media_path)}
+    candidate["_scoring_candidate"], _ = _resolve_candidate(scoring_record, index, media_path.parent)
     feature_input = {
         "description": " ".join(text_fields),
         "keywords": [],
@@ -261,7 +263,7 @@ def match_beats(beats, candidates):
         if unused:
             available = unused
         query = "\n".join(part for part in (beat["section"], beat["text"]) if part)
-        ranked = score_candidates(query, 0.1, available, usage)
+        ranked = score_candidates(query, None, available, usage)
         chosen = by_path[ranked[0]["file_path"]]
         usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
         previous_path = chosen["file_path"]

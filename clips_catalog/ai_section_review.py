@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 MAX_CATALOG_CLIPS = 400
+TOP_CANDIDATES_PER_BEAT = 20
 MAX_PAYLOAD_BYTES = 300_000
 MAX_ATTEMPTS = 3
 TIMEOUT_SEC = 60
@@ -66,7 +67,8 @@ def _catalog_entry(candidate: dict) -> dict:
     }
 
 
-def build_section_payload(script_text, section, sections, plan_rows, candidates, rules, final_choices) -> dict:
+def build_section_payload(script_text, section, sections, plan_rows, candidates, rules, final_choices,
+                          shortlists=None) -> dict:
     if len(candidates) > MAX_CATALOG_CLIPS:
         raise AiReviewError(
             f"eligible catalog has {len(candidates)} clips; limit is {MAX_CATALOG_CLIPS}",
@@ -83,13 +85,15 @@ def build_section_payload(script_text, section, sections, plan_rows, candidates,
             entry = {"beat_index": index, "beat_text": row["beat_text"]}
             if with_clip:
                 entry["current_clip_id"] = row["clip_id"]
+                if shortlists is not None:
+                    entry["candidate_clip_ids"] = shortlists[index]
             result.append(entry)
         return result
 
     payload = {
         "instructions": (
             "Rebuild ONLY the target section. Use the full script for story and pacing context. "
-            "Choose a clip_id from `catalog` for every beat of the target section. Do not invent clips, "
+            "Choose a clip_id from each beat's `candidate_clip_ids` in `catalog`. Do not invent clips, "
             "do not repeat a clip in adjacent beats (including the last clip of the previous section "
             "and the first clip of the next section), and do not change beat text. Treat `rules` as "
             "preferences, not hard constraints. Reply with JSON: "
@@ -186,7 +190,8 @@ def call_with_retries(hook: Callable, payload: dict, model: Optional[str], sleep
     raise last  # pragma: no cover
 
 
-def validate_proposal(proposal, section, rows, candidates, media_root, prev_choice, next_baseline) -> dict:
+def validate_proposal(proposal, section, rows, candidates, media_root, prev_choice, next_baseline,
+                      shortlists=None) -> dict:
     def fail(reason):
         return {"ok": False, "reason": reason, "choices": {}}
 
@@ -212,6 +217,8 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
             return fail("extra_beat")
         if "beat_text" in entry and entry["beat_text"] != expected[index]["beat_text"]:
             return fail("beat_text_changed")
+        if shortlists is not None and entry["clip_id"] not in shortlists[index]:
+            return fail("not_shortlisted")
         choices[index] = entry["clip_id"]
     if set(choices) != set(expected):
         return fail("missing_beat")
@@ -254,6 +261,28 @@ def _top_status(statuses: list[str]) -> str:
     return "failed"
 
 
+def _section_shortlists(rows, section_rows, candidates, by_id):
+    mt = _matcher()
+    if not section_rows or len(section_rows) > MAX_CATALOG_CLIPS:
+        raise AiReviewError("too many beats for a bounded section shortlist", "catalog_too_large")
+    limit = min(TOP_CANDIDATES_PER_BEAT, MAX_CATALOG_CLIPS // len(section_rows))
+    shortlists = {}
+    for row in section_rows:
+        index = row["beat_index"]
+        history = [by_id[prior["clip_id"]] for prior in rows
+                   if prior["beat_index"] < index and prior["clip_id"] in by_id]
+        ranked = mt._rank_resolve_candidates(
+            row["beat_text"], candidates, history, is_hook=index == 1, allow_previous=True
+        )
+        ids = [item["candidate"]["clip_id"] for item in ranked[:limit]]
+        current = row["clip_id"]
+        if current in by_id and current not in ids:
+            ids = [current, *ids[:limit - 1]]
+        shortlists[index] = ids
+    selected = {clip_id for ids in shortlists.values() for clip_id in ids}
+    return shortlists, [candidate for candidate in candidates if candidate["clip_id"] in selected]
+
+
 def review_plan(plan, script_text, candidates, media_root, hook, rules_root, model=None, sleep=None) -> dict:
     mt = _matcher()
     model = model or os.environ.get("TIMELINE_AI_MODEL") or DEFAULT_MODEL
@@ -291,8 +320,9 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
             continue
         final_choices = {row["beat_index"]: row["clip_id"] for row in rows if row["beat_index"] < first}
         try:
+            shortlists, shortlisted_candidates = _section_shortlists(rows, section_rows, candidates, by_id)
             payload = build_section_payload(
-                script_text, section, sections, rows, candidates, rules, final_choices
+                script_text, section, sections, rows, shortlisted_candidates, rules, final_choices, shortlists
             )
             response, attempts = call_with_retries(hook, payload, model, sleep=sleep)
         except AiReviewError as error:
@@ -308,7 +338,8 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
         prev_choice = next((row["clip_id"] for row in rows if row["beat_index"] == first - 1), None)
         next_baseline = next((row["clip_id"] for row in rows if row["beat_index"] == last + 1), None)
         verdict = validate_proposal(
-            response, section, section_rows, candidates, media_root, prev_choice, next_baseline
+            response, section, section_rows, shortlisted_candidates, media_root, prev_choice, next_baseline,
+            shortlists
         )
         if not verdict["ok"]:
             record.update(status="ai_rejected", fallback_reason=verdict["reason"])

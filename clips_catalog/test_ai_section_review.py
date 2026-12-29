@@ -261,6 +261,43 @@ class ReviewPlanTests(unittest.TestCase):
         self.addCleanup(self._temp.cleanup)
         self.world = World(Path(self._temp.name))
 
+    def test_large_catalog_is_shortlisted_per_beat_and_lower_choice_is_accepted(self):
+        plan, candidates = self.world.build()
+        template = candidates[4]
+        candidates.extend(
+            {**template, "clip_id": f"extra-{i:04d}"} for i in range(450)
+        )
+        seen = []
+
+        def hook(payload, model):
+            seen.append(payload)
+            beats = payload["target_section"]["beats"]
+            return {"section_id": payload["target_section"]["section_id"], "beats": [
+                {"beat_index": beat["beat_index"], "clip_id": beat["candidate_clip_ids"][-1]}
+                for beat in beats
+            ]}
+
+        plan, _ = self.world.review(hook, plan, candidates)
+        self.assertEqual(2, len(seen))
+        self.assertLessEqual(len(seen[0]["catalog"]), 400)
+        self.assertGreater(len(seen[0]["target_section"]["beats"][0]["candidate_clip_ids"]), 1)
+        self.assertEqual("ai_applied", plan["ai_review"]["sections"][0]["status"])
+        self.assertLess(plan["ai_review"]["sections"][0]["score_delta"]["1"], 0)
+
+    def test_proposal_outside_beat_shortlist_is_rejected(self):
+        plan, candidates = self.world.build()
+        with patch.object(ai, "TOP_CANDIDATES_PER_BEAT", 1, create=True):
+            def hook(payload, model):
+                beats = payload["target_section"]["beats"]
+                other = next(c["clip_id"] for c in payload["catalog"]
+                             if c["clip_id"] not in beats[0]["candidate_clip_ids"])
+                return {"section_id": payload["target_section"]["section_id"], "beats": [
+                    {"beat_index": beats[0]["beat_index"], "clip_id": other},
+                    {"beat_index": beats[1]["beat_index"], "clip_id": beats[1]["candidate_clip_ids"][0]},
+                ]}
+            plan, _ = self.world.review(hook, plan, candidates)
+        self.assertEqual("not_shortlisted", plan["ai_review"]["sections"][0]["fallback_reason"])
+
     def test_valid_proposals_apply_whole_sections_in_order_with_full_script(self):
         plan, candidates = self.world.build()
         mapping = self.world.valid_choices(plan)
@@ -368,7 +405,7 @@ class ReviewPlanTests(unittest.TestCase):
     def test_catalog_too_large_skips_without_calling_hook(self):
         plan, candidates = self.world.build()
         calls = []
-        with patch.object(ai, "MAX_CATALOG_CLIPS", 2):
+        with patch.object(ai, "MAX_CATALOG_CLIPS", 1):
             plan, _ = self.world.review(lambda p, m: calls.append(1), plan, candidates)
         self.assertEqual([], calls)
         self.assertEqual("skipped", plan["ai_review"]["status"])

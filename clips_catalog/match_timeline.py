@@ -417,6 +417,10 @@ def load_clips(catalog_path: Path, fps: int) -> list[dict]:
             "players": [str(item) for item in players if isinstance(item, str)],
             "actions": _record_text_values(record, "actions"),
         }
+        scoring_record = {**record, "relative_path": str(media_path)}
+        clip["_scoring_candidate"], _ = _resolve_candidate(scoring_record, index, media_path.parent)
+        if clip["_scoring_candidate"] is not None:
+            clip["_scoring_candidate"]["duration_sec"] = duration
         clip["features"] = clip_features(clip)
         clips.append(clip)
     for item in invalid:
@@ -514,7 +518,10 @@ def allocate_frames(beats: list[str], duration_sec: float, fps: int) -> list[int
 def _rationale(features: dict, clip: dict, repeat_penalty: bool, fallback: bool) -> list[str]:
     candidate = clip["features"]
     reasons = []
-    if features["entities"] & candidate["entities"]:
+    players = (clip.get("_scoring_candidate") or {}).get(
+        "players", {_normalize_slug(player) for player in clip.get("players", [])}
+    )
+    if features["entities"] & players:
         reasons.append("player/entity alignment")
     if features["slams"] & candidate["slams"]:
         reasons.append("Grand Slam alignment")
@@ -525,59 +532,64 @@ def _rationale(features: dict, clip: dict, repeat_penalty: bool, fallback: bool)
     shared = features["tokens"] & candidate["tokens"]
     if shared:
         reasons.append("description/keyword overlap: " + ", ".join(sorted(shared)[:5]))
-    if clip["duration_sec"] >= clip.get("target_duration_sec", 0):
-        reasons.append("clip has enough source duration")
-    else:
-        reasons.append("source clip will repeat to cover the beat")
+    target_duration = clip.get("target_duration_sec")
+    if target_duration is not None:
+        if clip["duration_sec"] >= target_duration:
+            reasons.append("clip has enough source duration")
+        else:
+            reasons.append("source clip will repeat to cover the beat")
     if fallback:
         reasons.append("general tennis/cinematic fallback")
     if repeat_penalty:
         reasons.append("repeat penalized while unused clips remain")
-    return reasons or ["best available semantic and duration fit"]
+    return reasons or [
+        "best available semantic and duration fit" if target_duration is not None
+        else "best available semantic fit"
+    ]
 
 
-def score_candidates(text: str, target_duration_sec: float, clips: list[dict], usage: dict) -> list[dict]:
+def score_candidates(text: str, target_duration_sec: Optional[float], clips: list[dict], usage: dict) -> list[dict]:
     features = beat_features(text)
     unused_exists = any(usage.get(clip["file_path"], 0) == 0 for clip in clips)
-    raw_scores = []
+    adapted = []
     for clip in clips:
-        candidate = clip["features"]
-        score = 0.0
-        common_entities = features["entities"] & candidate["entities"]
-        common_slams = features["slams"] & candidate["slams"]
-        common_years = features["years"] & candidate["years"]
-        common_actions = features["actions"] & candidate["actions"]
-        common_cues = features["cues"] & candidate["cues"]
-        score += 12 * len(common_entities)
-        score += 8 * len(common_slams)
-        score += 6 * len(common_years)
-        score += 3 * len(common_actions)
-        score += 2 * len(common_cues)
-        shared_tokens = features["tokens"] & candidate["tokens"]
-        score += min(8, len(shared_tokens) * 1.5)
-        score -= sum(penalty for _, penalty in _entity_mismatches(
-            features, candidate["entities"],
-            candidate["cues"] & {"court-clay", "court-grass", "court-hard"},
-            candidate["slams"], candidate["years"],
-        ))
-        clip["target_duration_sec"] = target_duration_sec
-        if clip["duration_sec"] >= target_duration_sec:
-            score += 4
-        else:
-            score -= min(5, (target_duration_sec - clip["duration_sec"]) / max(clip["duration_sec"], 0.1))
-        is_general = any(
-            cue in candidate["cues"] for cue in ("cinematic", "hero-shot", "court-clay", "court-grass", "court-hard")
-        ) or bool(candidate["actions"])
-        fallback = score < 2 and is_general
-        if fallback:
-            score += 2
+        data = clip["features"]
+        if clip.get("_scoring_candidate") is not None:
+            adapted.append({
+                **clip["_scoring_candidate"], "clip_id": clip["file_path"],
+                "resolved_path": clip["file_path"], "_clip": clip,
+            })
+            continue
+        players = {_normalize_slug(player) for player in clip.get("players", [])}
+        strokes = {action.removeprefix("shot-") for action in data["actions"] if action.startswith("shot-")}
+        surfaces = sorted(data["cues"] & {"court-clay", "court-grass", "court-hard"})
+        adapted.append({
+            "clip_id": clip["file_path"], "resolved_path": clip["file_path"],
+            "player": next(iter(sorted(players)), None), "players": players,
+            "stroke": next(iter(sorted(strokes)), None), "strokes": strokes,
+            "tournament": clip.get("grand_slam"), "year": clip.get("year"),
+            "surface": surfaces[0] if surfaces else None, "duration_sec": clip["duration_sec"],
+            "description": clip.get("description", ""), "tokens": data["tokens"],
+            "angles": data["cues"] & set(ANGLE_TAGS),
+            "tags": set(clip.get("keywords", ())) | data["cues"],
+            "_clip": clip,
+        })
+    ranked = _rank_resolve_candidates(
+        text, adapted, [], target_duration_sec=target_duration_sec,
+        score_duration=target_duration_sec is not None,
+    )
+    raw_scores = []
+    for item in ranked:
+        clip = item["candidate"]["_clip"]
         repeated = usage.get(clip["file_path"], 0) > 0 and unused_exists
-        if repeated:
-            score -= 30
-        raw_scores.append((score, clip, repeated, fallback))
+        score = item["score"] - (30 if repeated else 0)
+        raw_scores.append((score, clip, repeated, False))
     raw_scores.sort(key=lambda item: (-item[0], item[1]["file_path"]))
     result = []
     for score, clip, repeated, fallback in raw_scores:
+        players = (clip.get("_scoring_candidate") or {}).get(
+            "players", {_normalize_slug(player) for player in clip.get("players", [])}
+        )
         result.append({
             "file_path": clip["file_path"],
             "duration_sec": clip["duration_sec"],
@@ -587,9 +599,9 @@ def score_candidates(text: str, target_duration_sec: float, clips: list[dict], u
             "grand_slam": clip["grand_slam"],
             "source_frames": clip["source_frames"],
             "score": round(score, 3),
-            "rationale": _rationale(features, clip, repeated, fallback),
+            "rationale": _rationale(features, {**clip, "target_duration_sec": target_duration_sec}, repeated, fallback),
             "context": {
-                "matched_entities": sorted(features["entities"] & clip["features"]["entities"]),
+                "matched_entities": sorted(features["entities"] & players),
                 "matched_years": sorted(features["years"] & clip["features"]["years"]),
                 "matched_grand_slams": sorted(features["slams"] & clip["features"]["slams"]),
                 "matched_actions": sorted(features["actions"] & clip["features"]["actions"]),
@@ -1023,7 +1035,7 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
     description = _first_metadata_text(record, "description") or ""
     searchable_text = " ".join([description, *players, *tags, resolved.name])
     text_features = _text_features(searchable_text)
-    normalized_players = {_normalize_slug(player) for player in players} | text_features["entities"]
+    normalized_players = {_normalize_slug(player) for player in players}
     strokes = _stroke_tags(_record_text_values(record, "actions"))
     surface = _first_metadata_text(record, "surface")
     if not surface or surface.casefold() in {"court-indoor", "court-outdoor", "indoor", "outdoor"}:
@@ -1165,11 +1177,13 @@ def _target_duration_sec(beat_text: str) -> float:
 
 
 def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: list[dict],
-                             is_hook: bool = False) -> list[dict]:
+                             is_hook: bool = False, allow_previous: bool = False,
+                             target_duration_sec: Optional[float] = None,
+                             score_duration: bool = True) -> list[dict]:
     previous = history[-1] if history else None
     available = [
         candidate for candidate in candidates
-        if previous is None or candidate["clip_id"] != previous["clip_id"]
+        if allow_previous or previous is None or candidate["clip_id"] != previous["clip_id"]
     ]
     ranked = []
     recent = history[-4:]
@@ -1212,8 +1226,8 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
             score -= penalty
             penalties.append(f"{label} mismatch: -{penalty}")
         duration = candidate.get("duration_sec")
-        target = _target_duration_sec(beat_text)
-        if duration:
+        target = target_duration_sec if target_duration_sec is not None else _target_duration_sec(beat_text)
+        if score_duration and duration:
             if duration < target:
                 penalty = 12 * (target - duration) / target
                 score -= penalty
@@ -1222,6 +1236,9 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
                 penalty = min(6, (duration / target - 2) * 2)
                 score -= penalty
                 penalties.append(f"clip much longer than estimated beat: -{penalty:.2f}")
+        elif score_duration:
+            score -= 2
+            penalties.append("unknown source duration: -2")
         intent_delta, intent_notes = _intent_adjustment(beat_text, candidate)
         score += intent_delta
         penalties.extend(intent_notes)
@@ -1543,6 +1560,12 @@ def _build_and_review(script_path: Path, script_text: str, catalog: Path, media_
         + (f"; fallback reasons: {', '.join(reasons)}" if reasons else ""),
         file=sys.stderr,
     )
+    if audit["status"] != "applied":
+        print(
+            f"WARNING: AI review {audit['status']}; deterministic choices retained for "
+            f"{sum(item['status'] != 'ai_applied' for item in audit['sections'])} section(s)"
+            + (f" ({', '.join(reasons)})" if reasons else "") + "."
+        )
     return plan, missing
 
 
