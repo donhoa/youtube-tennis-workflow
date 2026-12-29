@@ -159,6 +159,8 @@ Review is opt-in. The script does not call a model by itself: `--review` without
 
 `generate_resolve_timeline.py` is a separate, script-driven alternative to the FCPXML exporter above; it does not replace or remove the FCPXML matching workflow. It reads a plain-text or Markdown script, splits its lines into sentence beats, and matches them against existing catalog media using player names, tournament and year cues, shot/action tags, descriptions, filenames, and paths. Reused clips are skipped while unused alternatives are available, and adjacent beats use different clips whenever more than one candidate exists. Missing or unsafe paths are reported and excluded; generation stops if no usable media remains.
 
+This untimed workflow does not use clip duration in its ranking and appends clips untrimmed.
+
 The default catalog is `clips_catalog/catalog.json`, the default media root is `/Users/donhoang/02_Cataloged`, and the default generated Lua file is `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/build_tennis_timeline.lua`. Use `--media-root` and `--output` to override those locations. By default all usable catalog clips are candidates; `--sample` uses a deterministic sample of 20 clips, or pass a count such as `--sample 8`. `--all` explicitly selects the full catalog.
 
 ```bash

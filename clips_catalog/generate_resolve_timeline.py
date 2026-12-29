@@ -263,7 +263,7 @@ def match_beats(beats, candidates):
         if unused:
             available = unused
         query = "\n".join(part for part in (beat["section"], beat["text"]) if part)
-        ranked = score_candidates(query, 0.1, available, usage)
+        ranked = score_candidates(query, None, available, usage)
         chosen = by_path[ranked[0]["file_path"]]
         usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
         previous_path = chosen["file_path"]

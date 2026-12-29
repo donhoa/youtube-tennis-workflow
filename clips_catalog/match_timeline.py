@@ -532,18 +532,23 @@ def _rationale(features: dict, clip: dict, repeat_penalty: bool, fallback: bool)
     shared = features["tokens"] & candidate["tokens"]
     if shared:
         reasons.append("description/keyword overlap: " + ", ".join(sorted(shared)[:5]))
-    if clip["duration_sec"] >= clip.get("target_duration_sec", 0):
-        reasons.append("clip has enough source duration")
-    else:
-        reasons.append("source clip will repeat to cover the beat")
+    target_duration = clip.get("target_duration_sec")
+    if target_duration is not None:
+        if clip["duration_sec"] >= target_duration:
+            reasons.append("clip has enough source duration")
+        else:
+            reasons.append("source clip will repeat to cover the beat")
     if fallback:
         reasons.append("general tennis/cinematic fallback")
     if repeat_penalty:
         reasons.append("repeat penalized while unused clips remain")
-    return reasons or ["best available semantic and duration fit"]
+    return reasons or [
+        "best available semantic and duration fit" if target_duration is not None
+        else "best available semantic fit"
+    ]
 
 
-def score_candidates(text: str, target_duration_sec: float, clips: list[dict], usage: dict) -> list[dict]:
+def score_candidates(text: str, target_duration_sec: Optional[float], clips: list[dict], usage: dict) -> list[dict]:
     features = beat_features(text)
     unused_exists = any(usage.get(clip["file_path"], 0) == 0 for clip in clips)
     adapted = []
@@ -569,7 +574,10 @@ def score_candidates(text: str, target_duration_sec: float, clips: list[dict], u
             "tags": set(clip.get("keywords", ())) | data["cues"],
             "_clip": clip,
         })
-    ranked = _rank_resolve_candidates(text, adapted, [], target_duration_sec=target_duration_sec)
+    ranked = _rank_resolve_candidates(
+        text, adapted, [], target_duration_sec=target_duration_sec,
+        score_duration=target_duration_sec is not None,
+    )
     raw_scores = []
     for item in ranked:
         clip = item["candidate"]["_clip"]
@@ -1170,7 +1178,8 @@ def _target_duration_sec(beat_text: str) -> float:
 
 def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: list[dict],
                              is_hook: bool = False, allow_previous: bool = False,
-                             target_duration_sec: Optional[float] = None) -> list[dict]:
+                             target_duration_sec: Optional[float] = None,
+                             score_duration: bool = True) -> list[dict]:
     previous = history[-1] if history else None
     available = [
         candidate for candidate in candidates
@@ -1218,7 +1227,7 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
             penalties.append(f"{label} mismatch: -{penalty}")
         duration = candidate.get("duration_sec")
         target = target_duration_sec if target_duration_sec is not None else _target_duration_sec(beat_text)
-        if duration:
+        if score_duration and duration:
             if duration < target:
                 penalty = 12 * (target - duration) / target
                 score -= penalty
@@ -1227,7 +1236,7 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
                 penalty = min(6, (duration / target - 2) * 2)
                 score -= penalty
                 penalties.append(f"clip much longer than estimated beat: -{penalty:.2f}")
-        else:
+        elif score_duration:
             score -= 2
             penalties.append("unknown source duration: -2")
         intent_delta, intent_notes = _intent_adjustment(beat_text, candidate)

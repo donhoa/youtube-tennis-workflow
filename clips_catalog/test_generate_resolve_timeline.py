@@ -40,6 +40,7 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
                 "players": entry.get("players", []),
                 "grand_slam": entry.get("grand_slam"),
                 "year": entry.get("year"),
+                "duration_sec": entry.get("duration_sec"),
             })
         catalog_path = root / "catalog.json"
         catalog_path.write_text(json.dumps({"clips": records}), encoding="utf-8")
@@ -134,6 +135,16 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
             matches = match_beats(parse_beats("A tennis point."), load_candidates(catalog, media_root))
             self.assertNotIn("target_duration_sec", matches[0]["clip"])
             self.assertNotIn("targetDuration", render_lua(matches).split("local clips =", 1)[1].split("}", 1)[0])
+
+    def test_untimed_matching_does_not_favor_any_source_duration(self):
+        for first_duration, second_duration in ((30.0, None), (None, 30.0), (0.2, 30.0), (30.0, 0.2)):
+            with self.subTest(first=first_duration, second=second_duration), tempfile.TemporaryDirectory() as temp_dir:
+                catalog, media_root = self._catalog(Path(temp_dir), [
+                    {"clip_id": "first", "relative_path": "a.mp4", "duration_sec": first_duration},
+                    {"clip_id": "second", "relative_path": "z.mp4", "duration_sec": second_duration},
+                ])
+                matches = match_beats(parse_beats("A neutral point."), load_candidates(catalog, media_root))
+                self.assertEqual("first", matches[0]["clip"]["clip_id"])
 
     def test_candidate_matching_uses_filename_and_relative_path_cues(self):
         with tempfile.TemporaryDirectory() as temp_dir:
