@@ -1953,7 +1953,7 @@ def write_resolve_lua(rows: list[dict], lua_path: Path) -> None:
                 "clip_id": row["clip_id"], "file_path": row["resolved_path"],
                 "duration_sec": row.get("duration_sec"),
                 "target_duration_sec": row.get("target_duration_sec"),
-            }})
+            }, "beat_text": row.get("beat_text")})
         else:
             matches.append({"clip": row})
     lua_path = lua_path.expanduser()

@@ -12,11 +12,13 @@ if __package__:
     from .match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
     detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
+    _target_duration_sec,
 )
 else:
     from match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
     detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
+    _target_duration_sec,
 )
 
 
@@ -286,7 +288,8 @@ def match_beats(beats, candidates):
             matches.append({
                 "beat": beat, "clip": None, "intended_subject": subject,
                 "placeholder": {"kind": placeholder[0], "reason": placeholder[1],
-                                "beat_index": number, "beat_text": beat["text"]},
+                                "beat_index": number, "beat_text": beat["text"],
+                                "target_duration_sec": _target_duration_sec(beat["text"])},
             })
             continue
         available = candidates
@@ -332,24 +335,35 @@ def lua_quote(value):
 
 
 def render_lua(matches):
-    def timing(clip):
+    def _duration(value, beat_text=None):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+        # Legacy rows may lack target_duration_sec; estimate from beat text
+        # at the existing 150 wpm convention (see _target_duration_sec).
+        return _target_duration_sec(beat_text) if beat_text else None
+
+    def timing(match):
+        clip = match["clip"]
         fields = []
-        if clip.get("target_duration_sec") is not None:
-            fields.append(f", targetDuration = {clip['target_duration_sec']}")
-        if clip.get("duration_sec") is not None and clip.get("target_duration_sec") is not None:
+        # No estimate fallback for real clips: untimed/legacy rows stay
+        # untrimmed exactly as before; only placeholders estimate a gap.
+        target = _duration(clip.get("target_duration_sec"))
+        if target is not None:
+            fields.append(f", targetDuration = {target}")
+        if clip.get("duration_sec") is not None:
             fields.append(f", sourceDuration = {clip['duration_sec']}")
         return "".join(fields)
 
     def entry(match):
         placeholder = match.get("placeholder")
         if placeholder:
-            # Intentional empty slot: a marker in sequence, never a substitute
-            # clip. Resolve appends sequentially, so Don inserts the manual
-            # footage/graphic at this position; targetDuration records the
-            # estimated beat length when known.
-            fields = ""
-            if placeholder.get("target_duration_sec") is not None:
-                fields = f", targetDuration = {placeholder['target_duration_sec']}"
+            # Intentional empty slot: never a substitute clip. The Lua loop
+            # advances its recordFrame cursor by targetDuration without
+            # appending, leaving a timed blank gap on the video track for
+            # Don's pre-planned graphic/manual footage.
+            target = _duration(placeholder.get("target_duration_sec"),
+                               placeholder.get("beat_text"))
+            fields = f", targetDuration = {target}" if target is not None else ""
             label = placeholder.get("beat_text") or placeholder.get("reason") or ""
             return "    { placeholder = %s, beat = %s%s }," % (
                 lua_quote(placeholder["kind"]), lua_quote(label), fields,
@@ -357,7 +371,7 @@ def render_lua(matches):
         return "    { id = %s, path = %s%s }," % (
             lua_quote(match["clip"]["clip_id"]),
             lua_quote(match["clip"]["file_path"]),
-            timing(match["clip"]),
+            timing(match),
         )
 
     clips = "\n".join(entry(match) for match in matches)
@@ -407,13 +421,29 @@ end
 local clips = {{
 {clips}
 }}
+-- Timed placement: recordFrame is an absolute timeline frame (timelines often
+-- start at 01:00:00:00), so the cursor is based on GetStartFrame(), never 0.
+-- Placeholder entries advance the cursor without appending, leaving a timed
+-- blank gap on the video track sized to the beat.
+local timelineFps = tonumber(project:GetSetting("timelineFrameRate")) or 24
+if timelineFps <= 0 then timelineFps = 24 end
+local cursor = timeline:GetStartFrame() or 0
+local function advanceBy(seconds)
+    if seconds and seconds > 0 then
+        cursor = cursor + math.max(1, math.floor(seconds * timelineFps + 0.5))
+    end
+end
 for _, clip in ipairs(clips) do
     if clip.placeholder then
-        print("PLACEHOLDER (" .. clip.placeholder .. "): insert manual footage/graphic here -- " .. clip.beat)
+        local gapFrames = math.max(1, math.floor((clip.targetDuration or 1) * timelineFps + 0.5))
+        print("PLACEHOLDER (" .. clip.placeholder .. "): blank gap of " .. gapFrames ..
+              " frames for manual footage/graphic -- " .. clip.beat)
+        cursor = cursor + gapFrames
     else
     local imported = pool:ImportMedia({{clip.path}})
     if not imported or not imported[1] then
         print("FAILED: import " .. clip.path)
+        advanceBy(clip.targetDuration or clip.sourceDuration)
     else
         local appended
         if clip.targetDuration and clip.sourceDuration then
@@ -425,16 +455,25 @@ for _, clip in ipairs(clips) do
                 local length = math.min(sourceFrames, math.max(1, math.floor(clip.targetDuration * fps + 0.5)))
                 local startFrame = math.min(math.floor(fps * 0.25 + 0.5), sourceFrames - length)
                 local endFrame = startFrame + length
-                appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], startFrame = startFrame, endFrame = endFrame}}}})
+                appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], startFrame = startFrame, endFrame = endFrame, recordFrame = cursor}}}})
             end
         else
             if clip.targetDuration then
                 print("WARNING: missing source duration; appending untrimmed " .. clip.path)
             end
-            appended = pool:AppendToTimeline({{imported[1]}})
+            appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], recordFrame = cursor}}}})
         end
         if not appended or (type(appended) == "table" and #appended == 0) then
             print("FAILED: append " .. clip.path)
+            advanceBy(clip.targetDuration or clip.sourceDuration)
+        else
+            local item = type(appended) == "table" and appended[1] or appended
+            local itemEnd = item and item.GetEnd and item:GetEnd()
+            if itemEnd and itemEnd > cursor then
+                cursor = itemEnd
+            else
+                advanceBy(clip.targetDuration or clip.sourceDuration)
+            end
         end
     end
     end

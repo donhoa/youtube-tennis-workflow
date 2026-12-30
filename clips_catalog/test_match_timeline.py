@@ -528,7 +528,7 @@ class TimelineMatcherTests(unittest.TestCase):
             self.assertIn('timelineResolutionWidth = "1920"', lua)
             self.assertIn("CreateEmptyTimeline", lua)
             self.assertIn("pool:ImportMedia({clip.path})", lua)
-            self.assertIn("pool:AppendToTimeline({imported[1]})", lua)
+            self.assertIn("recordFrame = cursor", lua)
             self.assertIn('print("FAILED: import " .. clip.path)', lua)
             self.assertIn('print("FAILED: append " .. clip.path)', lua)
 
@@ -1143,7 +1143,7 @@ class PlaceholderAndSubjectTests(unittest.TestCase):
         # Aggregate stats without chart language stay matched (rule 4).
         self.assertIsNone(detect_placeholder("He is winning 90% of his service games.", players, set()))
 
-    def test_plan_placeholder_rows_subjects_and_lua_marker(self):
+    def test_plan_placeholder_rows_subjects_and_lua_gap(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             world = World(root)
@@ -1169,6 +1169,8 @@ class PlaceholderAndSubjectTests(unittest.TestCase):
             lua = lua_path.read_text(encoding="utf-8")
             self.assertIn('placeholder = "chart"', lua)
             self.assertIn("PLACEHOLDER", lua)
+            self.assertIn("local cursor = timeline:GetStartFrame()", lua)
+            self.assertIn("cursor = cursor + gapFrames", lua)
             # Don fills the placeholder by hand; it then loads as a normal row.
             filled = json.loads(plan_path.read_text(encoding="utf-8"))
             filled["beats"][2]["clip_id"] = "TEN-000001"

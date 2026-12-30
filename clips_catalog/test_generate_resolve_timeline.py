@@ -174,7 +174,7 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
         self.assertIn('timelineResolutionWidth = "1920"', lua)
         self.assertIn('timelineResolutionHeight = "1080"', lua)
         self.assertIn("pool:ImportMedia({clip.path})", lua)
-        self.assertIn("pool:AppendToTimeline({imported[1]})", lua)
+        self.assertIn("pool:AppendToTimeline({{mediaPoolItem = imported[1], recordFrame = cursor}})", lua)
         self.assertIn('print("FAILED: import " .. clip.path)', lua)
         self.assertIn('print("FAILED: append " .. clip.path)', lua)
         self.assertIn(lua_quote(path), lua)
@@ -236,7 +236,7 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
 
 
 class PlaceholderLuaTests(unittest.TestCase):
-    def test_placeholder_entry_renders_marker_not_clip(self):
+    def test_placeholder_entry_renders_timed_blank_gap(self):
         lua = render_lua([
             {"clip": {"clip_id": "TEN-000001", "file_path": "/media/a.mp4"}},
             {"placeholder": {"kind": "injury", "reason": "sidelined",
@@ -244,8 +244,27 @@ class PlaceholderLuaTests(unittest.TestCase):
                              "target_duration_sec": 2.5}},
         ])
         self.assertIn('placeholder = "injury"', lua)
+        self.assertIn("targetDuration = 2.5", lua)
         self.assertIn("PLACEHOLDER", lua)
+        self.assertIn("blank gap of ", lua)
         self.assertIn("He was sidelined.", lua)
+        # Timed placement: cursor based on timeline start, never frame 0;
+        # placeholder advances it by its target duration without appending.
+        self.assertIn("local cursor = timeline:GetStartFrame()", lua)
+        self.assertIn("cursor = cursor + gapFrames", lua)
+        self.assertIn("recordFrame = cursor", lua)
+        self.assertIn("item:GetEnd()", lua)
+        # Failures advance the cursor so later gaps do not collapse.
+        self.assertIn("advanceBy(clip.targetDuration or clip.sourceDuration)", lua)
+
+    def test_placeholder_without_target_duration_estimates_from_beat_text(self):
+        lua = render_lua([
+            {"placeholder": {"kind": "chart", "reason": "chart",
+                             "beat_index": 1,
+                             "beat_text": "Look at this chart of hold percentage now."}},
+        ])
+        # 8 words at 150 wpm (2.5 words/sec) = 3.2s.
+        self.assertIn("targetDuration = 3.2", lua)
 
 
 if __name__ == "__main__":
