@@ -87,6 +87,7 @@ def build_section_payload(script_text, section, sections, plan_rows, candidates,
                 entry["current_clip_id"] = row["clip_id"]
                 entry["placeholder"] = row.get("placeholder")
                 entry["intended_subject"] = row.get("intended_subject")
+                entry["visual_intent"] = row.get("visual_intent")
                 if shortlists is not None:
                     entry["candidate_clip_ids"] = shortlists[index]
             result.append(entry)
@@ -104,6 +105,11 @@ def build_section_payload(script_text, section, sections, plan_rows, candidates,
             '{"beat_index": int, "placeholder": "chart"|"injury"|"historical"|"blind_hook"|'
             '"named_match"|"manual", "rationale": str} instead of a clip_id. Confirm a beat that '
             "already has a `placeholder` unless a shortlisted clip genuinely satisfies the rule. "
+            "Each beat also carries a deterministic `visual_intent` label (evidence, illustration, "
+            "technical, comparison, graphic, or emotional) describing what the visual is for; it is "
+            "explanatory only and must not change which clip you choose. If it is wrong, you may "
+            "return a corrected \"visual_intent\" for that beat; corrections are recorded for "
+            "debugging and never affect acceptance. "
             "Reply with JSON: "
             '{"section_id": str, "beats": [{"beat_index": int, "clip_id": str, "rationale": str}], '
             '"rules_report": [{"rule": str, "applied": bool, "reason": str}]}.'
@@ -212,6 +218,8 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
     choices: dict[int, Optional[str]] = {}
     placeholders: dict[int, str] = {}
     rationales: dict[int, str] = {}
+    visual_intents: dict[int, str] = {}
+    ignored_visual_intents: list[dict] = []
     for entry in proposal["beats"]:
         if (
             not isinstance(entry, dict)
@@ -230,6 +238,16 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
         rationale = entry.get("rationale")
         if isinstance(rationale, str) and rationale.strip():
             rationales[index] = rationale.strip()
+        # Optional visual-intent correction: explanatory only. A valid value
+        # is recorded; an invalid one is noted and ignored. Neither ever
+        # rejects the proposal or affects clip acceptance.
+        if "visual_intent" in entry and entry["visual_intent"] is not None:
+            if entry["visual_intent"] in _matcher().VISUAL_INTENTS:
+                visual_intents[index] = entry["visual_intent"]
+            else:
+                ignored_visual_intents.append(
+                    {"beat_index": index, "visual_intent": entry["visual_intent"]}
+                )
         if entry.get("placeholder") is not None:
             if entry["placeholder"] not in _matcher().PLACEHOLDER_KINDS:
                 return fail("bad_placeholder")
@@ -262,13 +280,14 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
     if next_baseline is not None and ordered[-1] == next_baseline:
         return fail("boundary_repeat")
     return {"ok": True, "reason": "", "choices": choices, "placeholders": placeholders,
-            "rationales": rationales}
+            "rationales": rationales, "visual_intents": visual_intents,
+            "ignored_visual_intents": ignored_visual_intents}
 
 
 def _choice_summary(rows):
     return [
         {"beat_index": row["beat_index"], "clip_id": row["clip_id"], "score": row["match_score"],
-         "placeholder": row.get("placeholder")}
+         "placeholder": row.get("placeholder"), "visual_intent": row.get("visual_intent")}
         for row in rows
     ]
 
@@ -336,6 +355,7 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
             "deterministic_choices": _choice_summary(section_rows),
             "ai_choices": [],
             "score_delta": {},
+            "visual_intent_corrections": [],
             "rules_report": [],
         }
         audit["sections"].append(record)
@@ -383,6 +403,9 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
                 new_rows.append(mt._empty_plan_row(
                     row["beat_index"], row["beat_text"], reason,
                     placeholder=kind, subject=row.get("intended_subject"),
+                    visual_intent=verdict.get("visual_intents", {}).get(
+                        row["beat_index"], row.get("visual_intent")
+                    ),
                 ))
                 continue
             item = mt.score_clip_for_beat(
@@ -394,6 +417,9 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
                 break
             new_rows.append(mt._row_from_choice(
                 row["beat_index"], row["beat_text"], item, subject=row.get("intended_subject"),
+                visual_intent=verdict.get("visual_intents", {}).get(
+                    row["beat_index"], row.get("visual_intent")
+                ),
             ))
             history.append(item["candidate"])
         if rejected:
@@ -408,8 +434,19 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
         }
         for old, new in zip(section_rows, new_rows):
             rows[rows.index(old)] = new
+        corrections = [
+            {"beat_index": old["beat_index"], "from": old.get("visual_intent"),
+             "to": new.get("visual_intent")}
+            for old, new in zip(section_rows, new_rows)
+            if new.get("visual_intent") != old.get("visual_intent")
+        ]
+        corrections.extend(
+            {**ignored, "ignored": True}
+            for ignored in verdict.get("ignored_visual_intents", [])
+        )
         record.update(
             status="ai_applied",
+            visual_intent_corrections=corrections,
             ai_choices=[
                 {**summary, "rationale": rationales.get(summary["beat_index"])}
                 for summary in _choice_summary(new_rows)

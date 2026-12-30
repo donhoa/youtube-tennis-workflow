@@ -335,7 +335,7 @@ class ReviewPlanTests(unittest.TestCase):
             self.assertEqual(
                 {"section_id", "section_name", "first_beat_index", "last_beat_index", "status", "attempts",
                  "error_category", "fallback_reason", "deterministic_choices", "ai_choices", "score_delta",
-                 "rules_report"},
+                 "visual_intent_corrections", "rules_report"},
                 set(section),
             )
             self.assertEqual("because", section["ai_choices"][0]["rationale"])
@@ -444,6 +444,54 @@ class ReviewPlanTests(unittest.TestCase):
         plan, _ = self.world.review(lambda p, m: proposal_for(p, mapping), plan, candidates)
         self.assertEqual("not_found", plan["ai_review"]["rules_file"])
         self.assertEqual("applied", plan["ai_review"]["status"])
+
+
+class VisualIntentReviewTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.world = World(Path(self._temp.name))
+
+    def _hook_with_intents(self, intents, mapping):
+        def hook(payload, model):
+            beats = payload["target_section"]["beats"]
+            # Payload carries the deterministic label for debugging.
+            assert all("visual_intent" in beat for beat in beats)
+            proposal = proposal_for(payload, mapping)
+            for entry in proposal["beats"]:
+                if entry["beat_index"] in intents:
+                    entry["visual_intent"] = intents[entry["beat_index"]]
+            return proposal
+        return hook
+
+    def test_ai_visual_intent_correction_recorded(self):
+        plan, candidates = self.world.build()
+        mapping = self.world.valid_choices(plan)
+        plan, _ = self.world.review(
+            self._hook_with_intents({1: "technical", 2: "evidence"}, mapping),
+            plan, candidates,
+        )
+        section = plan["ai_review"]["sections"][0]
+        self.assertEqual("ai_applied", section["status"])
+        self.assertEqual("technical", plan["beats"][0]["visual_intent"])
+        self.assertEqual("evidence", plan["beats"][1]["visual_intent"])
+        corrections = {(c["beat_index"], c["to"]) for c in section["visual_intent_corrections"]}
+        self.assertIn((1, "technical"), corrections)
+        self.assertEqual("technical", section["ai_choices"][0]["visual_intent"])
+
+    def test_bad_visual_intent_ignored_without_rejecting_choices(self):
+        plan, candidates = self.world.build()
+        baseline_intents = [row["visual_intent"] for row in plan["beats"]]
+        mapping = self.world.valid_choices(plan)
+        plan, _ = self.world.review(
+            self._hook_with_intents({1: "banana", 2: 42}, mapping), plan, candidates,
+        )
+        section = plan["ai_review"]["sections"][0]
+        self.assertEqual("ai_applied", section["status"])
+        self.assertEqual(baseline_intents[:2],
+                         [row["visual_intent"] for row in plan["beats"][:2]])
+        ignored = [c for c in section["visual_intent_corrections"] if c.get("ignored")]
+        self.assertEqual(2, len(ignored))
 
 
 class PlaceholderReviewTests(unittest.TestCase):

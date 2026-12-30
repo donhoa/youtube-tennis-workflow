@@ -12,13 +12,13 @@ if __package__:
     from .match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
     detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
-    _target_duration_sec,
+    _target_duration_sec, visual_intent_for,
 )
 else:
     from match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
     detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
-    _target_duration_sec,
+    _target_duration_sec, visual_intent_for,
 )
 
 
@@ -287,6 +287,7 @@ def match_beats(beats, candidates):
         if placeholder:
             matches.append({
                 "beat": beat, "clip": None, "intended_subject": subject,
+                "visual_intent": visual_intent_for(beat["text"], placeholder[0], beat["section"]),
                 "placeholder": {"kind": placeholder[0], "reason": placeholder[1],
                                 "beat_index": number, "beat_text": beat["text"],
                                 "target_duration_sec": _target_duration_sec(beat["text"])},
@@ -309,7 +310,10 @@ def match_beats(beats, candidates):
         usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
         history.append({"clip_id": chosen["file_path"], **ranked[0]})
         previous_path = chosen["file_path"]
-        matches.append({"beat": beat, "clip": chosen, "intended_subject": subject})
+        matches.append({
+            "beat": beat, "clip": chosen, "intended_subject": subject,
+            "visual_intent": visual_intent_for(beat["text"], section_text=beat["section"]),
+        })
     return matches
 
 

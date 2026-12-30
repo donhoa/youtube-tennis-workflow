@@ -8,11 +8,11 @@ Usage:
 Runs the deterministic Resolve-plan matcher over a golden set of labeled
 beats (default: eval_golden.json next to this file) and reports top-1
 subject accuracy, AI-shortlist (top-20) subject coverage, placeholder
-detection precision/recall, trophy moment-type alternation compliance, and
-tone accuracy. Golden format: {"catalog": [catalog records...],
+detection precision/recall, trophy moment-type alternation compliance,
+tone accuracy, and visual-intent accuracy. Golden format: {"catalog": [catalog records...],
 "sections": [{"name": ..., "beats": [{"text": ..., "expected_subject":
 slug-or-null, "expected_placeholder": kind-or-null, "expected_moment_type":
-optional, "expected_tone": optional}]}]}. To label a real held-out video or
+optional, "expected_tone": optional, "expected_visual_intent": optional}]}]}. To label a real held-out video or
 Don's QA swaps, add sections in that shape with the catalog records for the
 clips that were available; keep beat text to short excerpts.
 """
@@ -70,6 +70,7 @@ def evaluate(golden: dict) -> dict:
     shortlist_total = shortlist_covered = 0
     placeholder_tp = placeholder_fp = placeholder_fn = 0
     tone_total = tone_correct = 0
+    intent_total = intent_correct = 0
     moment_total = moment_correct = 0
     trophy_moment_sequence = []
     history = []
@@ -100,6 +101,10 @@ def evaluate(golden: dict) -> dict:
                 for item in ranked[:SHORTLIST_SIZE]
             ):
                 shortlist_covered += 1
+        if label.get("expected_visual_intent"):
+            intent_total += 1
+            if row.get("visual_intent") == label["expected_visual_intent"]:
+                intent_correct += 1
         if label.get("expected_tone") and chosen:
             tone_total += 1
             if label["expected_tone"] in chosen.get("tones", set()):
@@ -118,6 +123,8 @@ def evaluate(golden: dict) -> dict:
             "chosen_clip_id": row["clip_id"],
             "expected_placeholder": expected_placeholder,
             "actual_placeholder": actual_placeholder,
+            "expected_visual_intent": label.get("expected_visual_intent"),
+            "actual_visual_intent": row.get("visual_intent"),
         })
         if chosen:
             history.append(chosen)
@@ -136,6 +143,7 @@ def evaluate(golden: dict) -> dict:
         "moment_type_accuracy": _ratio(moment_correct, moment_total),
         "moment_alternation_compliance": _ratio(alternation_ok, alternation_pairs),
         "tone_accuracy": _ratio(tone_correct, tone_total),
+        "visual_intent_accuracy": _ratio(intent_correct, intent_total),
         "details": details,
     }
 
@@ -146,6 +154,7 @@ def format_report(metrics: dict) -> str:
         "top1_subject_accuracy", "shortlist_subject_coverage",
         "placeholder_precision", "placeholder_recall",
         "moment_type_accuracy", "moment_alternation_compliance", "tone_accuracy",
+        "visual_intent_accuracy",
     ):
         value = metrics[key]
         lines.append(f"  {key:<34} {'n/a' if value is None else f'{value:.3f}'}")

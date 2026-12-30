@@ -17,6 +17,7 @@ class EvalClipSelectionTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["moment_type_accuracy"], 0.9)
         self.assertGreaterEqual(metrics["moment_alternation_compliance"], 0.9)
         self.assertGreaterEqual(metrics["tone_accuracy"], 0.9)
+        self.assertGreaterEqual(metrics["visual_intent_accuracy"], 0.9)
         self.assertIn("top1_subject_accuracy", format_report(metrics))
 
 

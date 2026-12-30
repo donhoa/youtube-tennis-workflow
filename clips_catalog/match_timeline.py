@@ -56,11 +56,15 @@ RESOLVE_PLAN_FIELDS = (
     "placeholder",
     "placeholder_reason",
     "intended_subject",
+    "visual_intent",
 )
 # Intentional empty slots (see clip_selection_rules.md). A placeholder row has
 # clip_id/resolved_path null until Don fills it manually in the QA plan.
 PLACEHOLDER_KINDS = ("chart", "injury", "historical", "blind_hook", "named_match", "manual")
-NEW_PLAN_FIELDS = ("placeholder", "placeholder_reason", "intended_subject")
+# Debugging/explanatory only (see clip_intent.classify_visual_intent): what a
+# beat's visual is for. Never feeds scoring, shortlists, or AI acceptance.
+VISUAL_INTENTS = clip_intent.VISUAL_INTENTS
+NEW_PLAN_FIELDS = ("placeholder", "placeholder_reason", "intended_subject", "visual_intent")
 # Plans written before `description`/placeholder fields existed remain valid
 # input for --from-plan; these legacy shapes exclude the newer fields.
 LEGACY_RESOLVE_PLAN_FIELDS = tuple(
@@ -668,6 +672,17 @@ def detect_placeholder(text: str, catalog_players: set, catalog_slams: set,
     return None
 
 
+def visual_intent_for(text: str, placeholder: Optional[str] = None,
+                      section_text: Optional[str] = None) -> str:
+    """Deterministic visual-intent label for a beat (debugging only)."""
+    return clip_intent.classify_visual_intent(
+        text,
+        placeholder=placeholder,
+        named_player_count=len(_known_entities_ordered(text)),
+        section_text=section_text,
+    )
+
+
 def _entity_mismatches(beat: dict, players: set, surfaces: set, slams: set, years: set) -> list:
     mismatches = []
     for label, expected, actual, penalty in (
@@ -884,6 +899,9 @@ def match_beats(sections: list[Section], clips: list[dict], fps: int) -> tuple[l
                 "placeholder": placeholder[0] if placeholder else None,
                 "placeholder_reason": placeholder[1] if placeholder else None,
                 "intended_subject": subject,
+                "visual_intent": visual_intent_for(
+                    text, placeholder[0] if placeholder else None, section.name,
+                ),
                 "in_sec": 0,
                 "out_sec": min(frame_length, source_frames) / fps if chosen else target_duration,
                 "source_frames": source_frames,
@@ -928,6 +946,7 @@ def review_payload(beat: dict, prior_paths: list[str]) -> dict:
         "chosen": _public_candidate(beat["chosen"]) if beat.get("chosen") else None,
         "placeholder": beat.get("placeholder"),
         "intended_subject": beat.get("intended_subject"),
+        "visual_intent": beat.get("visual_intent"),
         "runner_ups": [_public_candidate(item) for item in beat["runner_ups"]],
         "previously_selected_file_paths": prior_paths,
     }
@@ -948,6 +967,11 @@ def apply_review_response(beat: dict, response) -> None:
         raise ValueError(f"Reviewer notes for {beat['beat_id']} must be a list of strings.")
     beat["review_flags"] = flags
     beat["review_notes"] = notes
+    # Optional visual-intent correction: explanatory only, a bad or missing
+    # value is ignored and never affects clip acceptance.
+    corrected_intent = response.get("visual_intent")
+    if corrected_intent in VISUAL_INTENTS:
+        beat["visual_intent"] = corrected_intent
     swap_to = response.get("swap_to")
     if swap_to is None:
         return
@@ -1134,6 +1158,8 @@ def write_shot_list(beats: list[dict], review: dict, fps: int) -> str:
             )
         if beat.get("intended_subject"):
             lines.append(f"**Intended subject:** {beat['intended_subject']}")
+        if beat.get("visual_intent"):
+            lines.append(f"**Visual intent:** {beat['visual_intent']}")
         if beat["runner_ups"]:
             lines.append("**Alternatives:**")
             lines.extend(
@@ -1194,6 +1220,7 @@ def create_plan(args, reviewer_provider=None) -> tuple[dict, list[Section]]:
         ],
         "beats": beats,
         "review": review,
+        "qa_corrections": [],
     }, sections
 
 
@@ -1668,7 +1695,9 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
     return ranked
 
 
-def _row_from_choice(index: int, text: str, choice: dict, subject: Optional[str] = None) -> dict:
+def _row_from_choice(index: int, text: str, choice: dict, subject: Optional[str] = None,
+                     visual_intent: Optional[str] = None,
+                     section_text: Optional[str] = None) -> dict:
     candidate = choice["candidate"]
     return {
         "beat_index": index,
@@ -1691,6 +1720,7 @@ def _row_from_choice(index: int, text: str, choice: dict, subject: Optional[str]
         "placeholder": None,
         "placeholder_reason": None,
         "intended_subject": subject,
+        "visual_intent": visual_intent or visual_intent_for(text, section_text=section_text),
     }
 
 
@@ -1721,7 +1751,9 @@ def score_clip_for_beat(beat_text: str, clip_id: str, candidates: list[dict], hi
 
 
 def _empty_plan_row(index: int, text: str, reason: str, placeholder: Optional[str] = None,
-                    subject: Optional[str] = None) -> dict:
+                    subject: Optional[str] = None,
+                    visual_intent: Optional[str] = None,
+                    section_text: Optional[str] = None) -> dict:
     return {
         "beat_index": index,
         "beat_text": text,
@@ -1740,6 +1772,9 @@ def _empty_plan_row(index: int, text: str, reason: str, placeholder: Optional[st
         "placeholder": placeholder,
         "placeholder_reason": reason if placeholder else None,
         "intended_subject": subject,
+        "visual_intent": visual_intent or visual_intent_for(
+            text, placeholder, section_text,
+        ),
     }
 
 
@@ -1790,6 +1825,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         if placeholder:
             rows.append(_empty_plan_row(
                 index, text, placeholder[1], placeholder=placeholder[0], subject=subject,
+                section_text=beat_sections[index - 1],
             ))
             continue
         ranked = _rank_resolve_candidates(
@@ -1802,7 +1838,10 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
                 if not candidates
                 else "hard no-back-to-back rule leaves no alternative clip ID"
             )
-            rows.append(_empty_plan_row(index, text, reason, subject=subject))
+            rows.append(_empty_plan_row(
+                index, text, reason, subject=subject,
+                section_text=beat_sections[index - 1],
+            ))
             continue
         choice = ranked[0]
         reserved = set(scarce[index:]) - {None}
@@ -1815,7 +1854,10 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
             if alternative:
                 choice = alternative
         candidate = choice["candidate"]
-        row = _row_from_choice(index, text, choice, subject=subject)
+        row = _row_from_choice(
+            index, text, choice, subject=subject,
+            section_text=beat_sections[index - 1],
+        )
         rows.append(row)
         history.append(candidate)
     return {
@@ -1825,6 +1867,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         "selection_mode": candidate_mode,
         "beats": rows,
         "missing_candidates": missing,
+        "qa_corrections": [],
     }
 
 
@@ -1834,10 +1877,19 @@ def _validate_plan_row(row, index: int) -> dict:
         set(LEGACY_RESOLVE_PLAN_FIELDS),
     )
     # Current rows carry every field; older rows may omit description,
-    # target_duration_sec, and/or the placeholder/subject fields.
+    # target_duration_sec, the placeholder/subject fields, and/or
+    # visual_intent (added later; legacy rows load with it absent and
+    # consumers treat missing as None rather than reclassifying, so a
+    # saved plan round-trips exactly as written).
     if not isinstance(row, dict) or not (
         set(row) == set(RESOLVE_PLAN_FIELDS)
-        or any(set(row) == shape or set(row) == shape | set(NEW_PLAN_FIELDS) for shape in legacy_shapes)
+        or set(row) | {"visual_intent"} == set(RESOLVE_PLAN_FIELDS)
+        or any(
+            set(row) == shape
+            or set(row) == shape | set(NEW_PLAN_FIELDS)
+            or set(row) == (shape | set(NEW_PLAN_FIELDS)) - {"visual_intent"}
+            for shape in legacy_shapes
+        )
         or set(row) == set(RESOLVE_PLAN_FIELDS) - set(NEW_PLAN_FIELDS)
     ):
         raise ValueError(
@@ -1855,6 +1907,8 @@ def _validate_plan_row(row, index: int) -> dict:
         raise ValueError(f"Plan row {index} has an invalid placeholder_reason.")
     if row.get("intended_subject") is not None and not isinstance(row["intended_subject"], str):
         raise ValueError(f"Plan row {index} has an invalid intended_subject.")
+    if row.get("visual_intent") is not None and row["visual_intent"] not in VISUAL_INTENTS:
+        raise ValueError(f"Plan row {index} has an invalid visual_intent.")
     # An unfilled placeholder legitimately has no clip yet; a filled one
     # (Don added clip_id/resolved_path by hand) validates like a normal row.
     unfilled_placeholder = placeholder is not None and row["clip_id"] is None and row["resolved_path"] is None
@@ -1912,6 +1966,7 @@ def load_approved_plan(plan_path: Path, media_root: Path) -> tuple[list[dict], l
                 "placeholder": row["placeholder"],
                 "placeholder_reason": row.get("placeholder_reason"),
                 "beat_index": row["beat_index"], "beat_text": row["beat_text"],
+                "visual_intent": row.get("visual_intent"),
             })
             continue
         try:
@@ -1926,6 +1981,7 @@ def load_approved_plan(plan_path: Path, media_root: Path) -> tuple[list[dict], l
             "clip_id": row["clip_id"], "file_path": str(path),
             "duration_sec": row["duration_sec"],
             "target_duration_sec": row.get("target_duration_sec"),
+            "visual_intent": row.get("visual_intent"),
         })
     if not usable:
         raise ValueError("The approved plan has no rows referencing existing media files or placeholders.")
@@ -2080,6 +2136,8 @@ def _main_ai_review_plan(args, ai_hook=None) -> int:
     plan, missing = _build_and_review(
         script_path, script_text, Path(catalog), Path(media_root), mode, ai_hook
     )
+    if isinstance(saved.get("qa_corrections"), list):
+        plan["qa_corrections"] = saved["qa_corrections"]
     return _write_plan_and_lua(plan, missing, Path(args.plan_out), Path(args.lua_out))
 
 

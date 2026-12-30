@@ -35,6 +35,7 @@ from clips_catalog.match_timeline import (
     _rank_resolve_candidates,
     detect_placeholder,
     write_resolve_lua,
+    write_shot_list,
     score_candidates,
     split_beats,
 )
@@ -1125,6 +1126,50 @@ class AiReviewFlowTests(unittest.TestCase):
         self.assertNotIn("SENTINEL", outputs[0])
 
 
+class VisualIntentPlanTests(unittest.TestCase):
+    def test_legacy_row_without_visual_intent_loads_and_bad_value_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = World(root)
+            candidates, missing = load_resolve_candidates(world.catalog, world.media_root, "all")
+            plan = build_resolve_plan(
+                "# Hook\nSinner lifts the trophy in celebration. Look at this chart of title totals here.\n",
+                candidates, missing, world.script_path, world.media_root, "all",
+            )
+            self.assertEqual("emotional", plan["beats"][0]["visual_intent"])
+            self.assertEqual("graphic", plan["beats"][1]["visual_intent"])
+            plan_path = root / "plan.json"
+            # Current-main shape: placeholder/subject fields, no visual_intent.
+            legacy = json.loads(json.dumps(plan))
+            for row in legacy["beats"]:
+                del row["visual_intent"]
+            plan_path.write_text(json.dumps(legacy), encoding="utf-8")
+            usable, warnings = load_approved_plan(plan_path, world.media_root)
+            self.assertEqual([], warnings)
+            self.assertIsNone(usable[0]["visual_intent"])
+            # Null is valid; a non-vocabulary value is not.
+            legacy["beats"][0]["visual_intent"] = None
+            plan_path.write_text(json.dumps(legacy), encoding="utf-8")
+            load_approved_plan(plan_path, world.media_root)
+            legacy["beats"][0]["visual_intent"] = "banana"
+            plan_path.write_text(json.dumps(legacy), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid visual_intent"):
+                load_approved_plan(plan_path, world.media_root)
+
+    def test_shot_list_shows_visual_intent(self):
+        beat = {
+            "beat_id": "b1", "start_sec": 0.0, "end_sec": 2.0, "duration_sec": 2.0,
+            "script_text": "Sinner lifts the trophy.", "chosen": None,
+            "placeholder": "manual", "placeholder_reason": "manual footage",
+            "intended_subject": "jannik-sinner", "visual_intent": "emotional",
+            "runner_ups": [], "review_flags": [], "review_notes": [],
+            "in_sec": 0, "out_sec": 2.0,
+        }
+        shot_list = write_shot_list([beat], {"status": "not_requested", "notes": []}, 24)
+        self.assertIn("**Visual intent:** emotional", shot_list)
+        self.assertIn("**Intended subject:** jannik-sinner", shot_list)
+
+
 class PlaceholderAndSubjectTests(unittest.TestCase):
     def test_placeholder_detection_kinds_and_conservative_none(self):
         players = {"jannik-sinner"}
@@ -1156,6 +1201,8 @@ class PlaceholderAndSubjectTests(unittest.TestCase):
             rows = plan["beats"]
             self.assertEqual("taylor-fritz", rows[1]["intended_subject"])
             self.assertEqual("chart", rows[2]["placeholder"])
+            self.assertEqual("graphic", rows[2]["visual_intent"])
+            self.assertEqual([], plan["qa_corrections"])
             self.assertIsNone(rows[2]["clip_id"])
             self.assertEqual("injury", rows[3]["placeholder"])
             self.assertTrue(all(set(row) == set(RESOLVE_PLAN_FIELDS) for row in rows))

@@ -73,3 +73,114 @@ def extract_intent(text: str) -> dict:
                     positive.add(term)
     negative -= positive
     return {"category": classify_beat(text), "positive": positive, "negative": negative}
+
+
+# --- Visual intent (debugging/explanatory only; never affects selection) ---
+#
+# Fixed vocabulary describing what a beat's visual is *for*, recorded on plan
+# rows so QA can tell "system misunderstood the narration" apart from "system
+# understood but found no suitable footage". It is not a matching rule: it
+# does not feed scoring, shortlists, or AI acceptance, and Gemini may correct
+# it without affecting clip choices.
+#
+# Precedence when several apply (first match wins):
+#   graphic > comparison > technical > emotional > evidence > illustration
+# Rationale: a chart beat naming two players is still a graphic; an explicit
+# two-player contrast outranks the shot mechanics inside it; a named
+# technique (serve-plus-one) outranks the emotion around it; explicit
+# celebration/reaction/pressure language outranks the factual claim it
+# accompanies ("lifting the trophy" is emotional, "won two titles" is
+# evidence); anything else factual/event-specific is evidence, and the
+# remainder is illustration.
+VISUAL_INTENTS = (
+    "evidence", "illustration", "technical", "comparison", "graphic",
+    "emotional",
+)
+
+_GRAPHIC_CUE = re.compile(
+    r"\b(?:chart|graph|graphic|column|axis|scatter\s*plot|bar\s+chart|"
+    r"line\s+chart|timeline|weighted\s+(?:total|totals|points?|titles?)|"
+    r"points?\s+total|look at (?:this|the) (?:chart|graph|column|table)|"
+    r"on (?:this|the) (?:chart|graph|table))\b",
+    re.IGNORECASE,
+)
+_COMPARISON_CUE = re.compile(
+    r"\b(?:versus|vs\.?|head[- ]to[- ]head|compared?\s+(?:to|with)|"
+    r"comparison|whereas|while|leads?|ahead of|behind|gap between|"
+    r"differen(?:ce|t)|both of them|each of them|meetings? against|"
+    r"record against|edge over|better than|more than|fewer than|"
+    r"twice as|half as)\b",
+    re.IGNORECASE,
+)
+_TECHNICAL_CUE = re.compile(
+    r"\b(?:serve[- ]plus[- ]one|serve\+1|plus[- ]one|double[- ]faults?|"
+    r"follow[- ]up shot|return position|ball toss|contact point|footwork|"
+    r"technique|mechanics|serve direction|serve placement|second[- ]serve|"
+    r"kick serve|slice serve|topspin|backspin|net clearance|"
+    r"tak(?:es|ing) the ball (?:earlier|on the rise)|early ball|"
+    r"redirect(?:ed|s|ing)? (?:the )?backhand)\b",
+    re.IGNORECASE,
+)
+_EMOTIONAL_CUE = re.compile(
+    r"\b(?:lifts? (?:the )?trophy|lifting (?:the )?trophy|trophy lift|"
+    r"celebrat\w*|reactions?|reacts|roars?|screams?|tears?|cries|crying|"
+    r"fist pump|head in (?:his|her) hands|falls? to (?:his|her) knees|"
+    r"dejected|devastated|heartbreak\w*|frustrat\w*|elated|joy\w*|"
+    r"crowd erupts?|pressure|momentum|clutch|nerve|tension|"
+    r"on the line|break point|match point|set point|tiebreak|tie-break)\b",
+    re.IGNORECASE,
+)
+_EVIDENCE_CUE = re.compile(
+    r"\b(?:won|wins?|winning|beat|beats|beaten|defeated|lost|loses|"
+    r"titles?|troph(?:y|ies)|champion\w*|final|semi-?final|quarter-?final|"
+    r"grand slam|masters|record|ranked|ranking|world no\.?|number one|"
+    r"year[- ]end|meetings?|straight (?:wins|losses|meetings)|"
+    r"head[- ]to[- ]head)\b|\b(?:19|20)\d{2}\b|"
+    r"\b\d+(?:[.,]\d+)?\s*(?:%|percent|aces?|titles?|wins?|matches|points?)\b|"
+    r"\b\d+\s*(?:-|–|—|and)\s*\d+\b",
+    re.IGNORECASE,
+)
+_EVENT_TERMS = (
+    "australian open", "french open", "roland garros", "wimbledon",
+    "us open", "u.s. open", "indian wells", "miami", "monte-carlo",
+    "monte carlo", "madrid", "rome", "cincinnati", "shanghai", "paris",
+    "turin", "atp finals", "davis cup", "olympic",
+)
+
+
+def classify_visual_intent(text: str, placeholder: str = None,
+                           named_player_count: int = 0,
+                           section_text: str = None) -> str:
+    """Classify a beat's visual intent (debugging label only).
+
+    ``placeholder`` is the deterministic placeholder kind, if any;
+    ``named_player_count`` is how many known players the beat names;
+    ``section_text`` is the section name, used only as a weak comparison
+    signal ("Alcaraz versus Sinner" sections). Precedence is documented
+    above VISUAL_INTENTS. Never raises; empty text is illustration.
+    """
+    text = text or ""
+    if placeholder == "chart" or _GRAPHIC_CUE.search(text):
+        return "graphic"
+    if placeholder == "blind_hook":
+        # Blind-test hooks hide two identities being compared.
+        return "comparison"
+    section_comparison = bool(
+        section_text and re.search(r"\b(?:versus|vs\.?)\b", section_text, re.IGNORECASE)
+    )
+    if (named_player_count >= 2 and _COMPARISON_CUE.search(text)) or (
+        section_comparison and _COMPARISON_CUE.search(text)
+    ):
+        return "comparison"
+    if _TECHNICAL_CUE.search(text):
+        return "technical"
+    if _EMOTIONAL_CUE.search(text):
+        return "emotional"
+    lowered = text.casefold()
+    if (
+        placeholder in {"historical", "named_match"}
+        or _EVIDENCE_CUE.search(text)
+        or any(term in lowered for term in _EVENT_TERMS)
+    ):
+        return "evidence"
+    return "illustration"

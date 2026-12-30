@@ -1,1 +1,417 @@
-{"catalog":[{"clip_id":"fritz-win","description":"Fritz winning moment on match point, relentless fist pump","duration_sec":6.0,"keywords":["winning-moment","relentless"],"players":["taylor-fritz"],"tournament":"Indian Wells"},{"clip_id":"fritz-lift","description":"Fritz lifts the trophy in the trophy ceremony, relentless season","duration_sec":6.0,"keywords":["trophy-lift","relentless"],"players":["taylor-fritz"],"tournament":"Indian Wells"},{"actions":["shot-serve"],"clip_id":"fritz-ace","description":"Fritz booming ace down the middle, close-up reaction","duration_sec":5.0,"keywords":["shot-serve","close-up","relentless"],"players":["taylor-fritz"]},{"clip_id":"fritz-rally","description":"Fritz baseline rally in a wide shot","duration_sec":8.0,"keywords":["rally","wide-shot"],"players":["taylor-fritz"]},{"actions":["shot-serve","shot-forehand"],"clip_id":"sinner-plus-one","description":"Sinner serve-plus-one forehand winner, controlled and methodical","duration_sec":6.0,"keywords":["serve-plus-one","controlled"],"players":["jannik-sinner"]},{"clip_id":"sinner-lift","description":"Sinner lifts the trophy, calm and composed","duration_sec":6.0,"keywords":["trophy-lift","controlled"],"players":["jannik-sinner"],"tournament":"Wimbledon"},{"clip_id":"sinner-closeup","description":"Sinner close-up reaction, controlled focus between points","duration_sec":5.0,"keywords":["close-up","reaction","controlled"],"players":["jannik-sinner"]},{"actions":["shot-backhand","shot-return"],"clip_id":"sinner-backhand","description":"Sinner redirected backhand return winner","duration_sec":6.0,"keywords":["shot-backhand","shot-return"],"players":["jannik-sinner"]},{"actions":["shot-forehand"],"clip_id":"alcaraz-forehand","description":"Alcaraz explosive forehand winner, triumphant roar","duration_sec":6.0,"keywords":["shot-forehand","explosive","triumphant"],"players":["carlos-alcaraz"]},{"clip_id":"alcaraz-lift","description":"Alcaraz lifts the trophy, triumphant celebration","duration_sec":6.0,"keywords":["trophy-lift","triumphant"],"players":["carlos-alcaraz"],"tournament":"Wimbledon"},{"clip_id":"alcaraz-closeup","description":"Alcaraz close-up reaction after a long rally","duration_sec":5.0,"keywords":["close-up","reaction"],"players":["carlos-alcaraz"]},{"actions":["shot-serve"],"clip_id":"zverev-serve","description":"Zverev methodical safe serve into the backhand, controlled","duration_sec":6.0,"keywords":["shot-serve","controlled"],"players":["alexander-zverev"]},{"actions":["shot-backhand"],"clip_id":"zverev-backhand","description":"Zverev steady backhand rally, measured and calm","duration_sec":8.0,"keywords":["shot-backhand","controlled"],"players":["alexander-zverev"]},{"actions":["shot-serve"],"clip_id":"mensik-serve","description":"Mensik explosive booming ace, volatile chaos energy","duration_sec":5.0,"keywords":["shot-serve","explosive","volatile"],"players":["jakub-mensik"]},{"clip_id":"mensik-double","description":"Mensik double fault at a bad moment, volatile and erratic","duration_sec":5.0,"keywords":["double-fault","volatile"],"players":["jakub-mensik"]},{"clip_id":"mensik-celebration","description":"Mensik wild celebration, chaotic fist pump to the crowd","duration_sec":5.0,"keywords":["celebration","volatile"],"players":["jakub-mensik"]},{"clip_id":"crowd","description":"Crowd in the stands erupting","duration_sec":5.0,"keywords":["crowd"],"players":[]},{"clip_id":"stadium","description":"Wide shot of the stadium at night","duration_sec":6.0,"keywords":["stadium","wide-shot"],"players":[]}],"description":"Synthetic golden beats modeled on Don's long-form scripts (Zverev No. 1, Alcaraz-Sinner 17-17, Best Servers). No script text is reproduced. Add held-out/QA-swap labels in the same shape: sections of labeled beats plus catalog records.","sections":[{"beats":[{"expected_placeholder":"blind_hook","expected_subject":null,"text":"Player A has seven major titles and Player B has exactly seven too."}],"name":"Hook"},{"beats":[{"expected_placeholder":null,"expected_subject":"taylor-fritz","expected_tone":"relentless","text":"Taylor Fritz is relentless, piling up aces week after week this season."},{"expected_placeholder":null,"expected_subject":"taylor-fritz","text":"His serve is carrying him through service game after service game."},{"expected_placeholder":"chart","expected_subject":"taylor-fritz","text":"Look at this chart and the column on the far right here."},{"expected_moment_type":"winning-moment","expected_placeholder":null,"expected_subject":"taylor-fritz","text":"Fritz finally has a title to show for the relentless pressure."},{"expected_moment_type":"trophy-lift","expected_placeholder":null,"expected_subject":"taylor-fritz","text":"Another trophy followed soon after, with the title count climbing."},{"expected_placeholder":null,"expected_subject":"taylor-fritz","text":"Semifinals at Indian Wells, Miami, Monte-Carlo, and Shanghai, plus finals in Madrid and Turin."}],"name":"Fritz the volume king"},{"beats":[{"expected_placeholder":null,"expected_subject":"jannik-sinner","text":"Jannik Sinner is the king of the serve-plus-one winner this year."},{"expected_placeholder":null,"expected_subject":"jannik-sinner","text":"His first follow-up shot is so loaded the pressure never stops."},{"expected_placeholder":"injury","expected_subject":"jannik-sinner","text":"But Sinner was sidelined with an injury and will miss the next event."},{"expected_placeholder":"historical","expected_subject":"andre-agassi","text":"Agassi in 1999 remains the benchmark for that kind of season."}],"name":"Sinner the solved equation"},{"beats":[{"expected_placeholder":null,"expected_subject":"carlos-alcaraz","text":"Carlos Alcaraz brings the explosive forehand that breaks rallies open."},{"expected_placeholder":null,"expected_subject":"jannik-sinner","text":"Jannik Sinner answers with control, taking the ball earlier every year."},{"expected_placeholder":null,"expected_subject":"carlos-alcaraz","text":"Alcaraz keeps finding another gear when the rally stretches long."},{"expected_placeholder":null,"expected_subject":"jannik-sinner","text":"Sinner keeps squeezing the court until there is nowhere left to hit."},{"expected_placeholder":null,"expected_subject":"carlos-alcaraz","text":"He turns defense into attack faster than anyone else on tour."},{"expected_placeholder":null,"expected_subject":"jannik-sinner","text":"He makes the whole thing look methodical, almost solved in advance."}],"name":"Alcaraz versus Sinner"},{"beats":[{"expected_placeholder":null,"expected_subject":"jakub-mensik","expected_tone":"volatile","text":"Jakub Mensik is volatile, a chaos engine nobody can solve yet."},{"expected_placeholder":null,"expected_subject":"jakub-mensik","text":"One game he is dealing aces, the next a double fault arrives."},{"expected_placeholder":null,"expected_subject":"jakub-mensik","text":"Six. He has won six straight meetings against the field this spring."}],"name":"Mensik the chaos engine"},{"beats":[{"expected_placeholder":null,"expected_subject":"alexander-zverev","expected_tone":"controlled","text":"Alexander Zverev is methodical, a safe hold machine on serve."},{"expected_placeholder":null,"expected_subject":"alexander-zverev","expected_tone":"controlled","text":"His accuracy is a shield, taking error out of the equation."}],"name":"Zverev the hold machine"}]}
+{
+  "catalog": [
+    {
+      "clip_id": "fritz-win",
+      "description": "Fritz winning moment on match point, relentless fist pump",
+      "duration_sec": 6.0,
+      "keywords": [
+        "winning-moment",
+        "relentless"
+      ],
+      "players": [
+        "taylor-fritz"
+      ],
+      "tournament": "Indian Wells"
+    },
+    {
+      "clip_id": "fritz-lift",
+      "description": "Fritz lifts the trophy in the trophy ceremony, relentless season",
+      "duration_sec": 6.0,
+      "keywords": [
+        "trophy-lift",
+        "relentless"
+      ],
+      "players": [
+        "taylor-fritz"
+      ],
+      "tournament": "Indian Wells"
+    },
+    {
+      "actions": [
+        "shot-serve"
+      ],
+      "clip_id": "fritz-ace",
+      "description": "Fritz booming ace down the middle, close-up reaction",
+      "duration_sec": 5.0,
+      "keywords": [
+        "shot-serve",
+        "close-up",
+        "relentless"
+      ],
+      "players": [
+        "taylor-fritz"
+      ]
+    },
+    {
+      "clip_id": "fritz-rally",
+      "description": "Fritz baseline rally in a wide shot",
+      "duration_sec": 8.0,
+      "keywords": [
+        "rally",
+        "wide-shot"
+      ],
+      "players": [
+        "taylor-fritz"
+      ]
+    },
+    {
+      "actions": [
+        "shot-serve",
+        "shot-forehand"
+      ],
+      "clip_id": "sinner-plus-one",
+      "description": "Sinner serve-plus-one forehand winner, controlled and methodical",
+      "duration_sec": 6.0,
+      "keywords": [
+        "serve-plus-one",
+        "controlled"
+      ],
+      "players": [
+        "jannik-sinner"
+      ]
+    },
+    {
+      "clip_id": "sinner-lift",
+      "description": "Sinner lifts the trophy, calm and composed",
+      "duration_sec": 6.0,
+      "keywords": [
+        "trophy-lift",
+        "controlled"
+      ],
+      "players": [
+        "jannik-sinner"
+      ],
+      "tournament": "Wimbledon"
+    },
+    {
+      "clip_id": "sinner-closeup",
+      "description": "Sinner close-up reaction, controlled focus between points",
+      "duration_sec": 5.0,
+      "keywords": [
+        "close-up",
+        "reaction",
+        "controlled"
+      ],
+      "players": [
+        "jannik-sinner"
+      ]
+    },
+    {
+      "actions": [
+        "shot-backhand",
+        "shot-return"
+      ],
+      "clip_id": "sinner-backhand",
+      "description": "Sinner redirected backhand return winner",
+      "duration_sec": 6.0,
+      "keywords": [
+        "shot-backhand",
+        "shot-return"
+      ],
+      "players": [
+        "jannik-sinner"
+      ]
+    },
+    {
+      "actions": [
+        "shot-forehand"
+      ],
+      "clip_id": "alcaraz-forehand",
+      "description": "Alcaraz explosive forehand winner, triumphant roar",
+      "duration_sec": 6.0,
+      "keywords": [
+        "shot-forehand",
+        "explosive",
+        "triumphant"
+      ],
+      "players": [
+        "carlos-alcaraz"
+      ]
+    },
+    {
+      "clip_id": "alcaraz-lift",
+      "description": "Alcaraz lifts the trophy, triumphant celebration",
+      "duration_sec": 6.0,
+      "keywords": [
+        "trophy-lift",
+        "triumphant"
+      ],
+      "players": [
+        "carlos-alcaraz"
+      ],
+      "tournament": "Wimbledon"
+    },
+    {
+      "clip_id": "alcaraz-closeup",
+      "description": "Alcaraz close-up reaction after a long rally",
+      "duration_sec": 5.0,
+      "keywords": [
+        "close-up",
+        "reaction"
+      ],
+      "players": [
+        "carlos-alcaraz"
+      ]
+    },
+    {
+      "actions": [
+        "shot-serve"
+      ],
+      "clip_id": "zverev-serve",
+      "description": "Zverev methodical safe serve into the backhand, controlled",
+      "duration_sec": 6.0,
+      "keywords": [
+        "shot-serve",
+        "controlled"
+      ],
+      "players": [
+        "alexander-zverev"
+      ]
+    },
+    {
+      "actions": [
+        "shot-backhand"
+      ],
+      "clip_id": "zverev-backhand",
+      "description": "Zverev steady backhand rally, measured and calm",
+      "duration_sec": 8.0,
+      "keywords": [
+        "shot-backhand",
+        "controlled"
+      ],
+      "players": [
+        "alexander-zverev"
+      ]
+    },
+    {
+      "actions": [
+        "shot-serve"
+      ],
+      "clip_id": "mensik-serve",
+      "description": "Mensik explosive booming ace, volatile chaos energy",
+      "duration_sec": 5.0,
+      "keywords": [
+        "shot-serve",
+        "explosive",
+        "volatile"
+      ],
+      "players": [
+        "jakub-mensik"
+      ]
+    },
+    {
+      "clip_id": "mensik-double",
+      "description": "Mensik double fault at a bad moment, volatile and erratic",
+      "duration_sec": 5.0,
+      "keywords": [
+        "double-fault",
+        "volatile"
+      ],
+      "players": [
+        "jakub-mensik"
+      ]
+    },
+    {
+      "clip_id": "mensik-celebration",
+      "description": "Mensik wild celebration, chaotic fist pump to the crowd",
+      "duration_sec": 5.0,
+      "keywords": [
+        "celebration",
+        "volatile"
+      ],
+      "players": [
+        "jakub-mensik"
+      ]
+    },
+    {
+      "clip_id": "crowd",
+      "description": "Crowd in the stands erupting",
+      "duration_sec": 5.0,
+      "keywords": [
+        "crowd"
+      ],
+      "players": []
+    },
+    {
+      "clip_id": "stadium",
+      "description": "Wide shot of the stadium at night",
+      "duration_sec": 6.0,
+      "keywords": [
+        "stadium",
+        "wide-shot"
+      ],
+      "players": []
+    }
+  ],
+  "description": "Synthetic golden beats modeled on Don's long-form scripts (Zverev No. 1, Alcaraz-Sinner 17-17, Best Servers). No script text is reproduced. Add held-out/QA-swap labels in the same shape: sections of labeled beats plus catalog records.",
+  "sections": [
+    {
+      "beats": [
+        {
+          "expected_placeholder": "blind_hook",
+          "expected_subject": null,
+          "text": "Player A has seven major titles and Player B has exactly seven too.",
+          "expected_visual_intent": "comparison"
+        }
+      ],
+      "name": "Hook"
+    },
+    {
+      "beats": [
+        {
+          "expected_placeholder": null,
+          "expected_subject": "taylor-fritz",
+          "expected_tone": "relentless",
+          "text": "Taylor Fritz is relentless, piling up aces week after week this season.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "taylor-fritz",
+          "text": "His serve is carrying him through service game after service game.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": "chart",
+          "expected_subject": "taylor-fritz",
+          "text": "Look at this chart and the column on the far right here.",
+          "expected_visual_intent": "graphic"
+        },
+        {
+          "expected_moment_type": "winning-moment",
+          "expected_placeholder": null,
+          "expected_subject": "taylor-fritz",
+          "text": "Fritz finally has a title to show for the relentless pressure.",
+          "expected_visual_intent": "emotional"
+        },
+        {
+          "expected_moment_type": "trophy-lift",
+          "expected_placeholder": null,
+          "expected_subject": "taylor-fritz",
+          "text": "Another trophy followed soon after, with the title count climbing.",
+          "expected_visual_intent": "evidence"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "taylor-fritz",
+          "text": "Semifinals at Indian Wells, Miami, Monte-Carlo, and Shanghai, plus finals in Madrid and Turin.",
+          "expected_visual_intent": "evidence"
+        }
+      ],
+      "name": "Fritz the volume king"
+    },
+    {
+      "beats": [
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jannik-sinner",
+          "text": "Jannik Sinner is the king of the serve-plus-one winner this year.",
+          "expected_visual_intent": "technical"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jannik-sinner",
+          "text": "His first follow-up shot is so loaded the pressure never stops.",
+          "expected_visual_intent": "technical"
+        },
+        {
+          "expected_placeholder": "injury",
+          "expected_subject": "jannik-sinner",
+          "text": "But Sinner was sidelined with an injury and will miss the next event.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": "historical",
+          "expected_subject": "andre-agassi",
+          "text": "Agassi in 1999 remains the benchmark for that kind of season.",
+          "expected_visual_intent": "evidence"
+        }
+      ],
+      "name": "Sinner the solved equation"
+    },
+    {
+      "beats": [
+        {
+          "expected_placeholder": null,
+          "expected_subject": "carlos-alcaraz",
+          "text": "Carlos Alcaraz brings the explosive forehand that breaks rallies open.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jannik-sinner",
+          "text": "Jannik Sinner answers with control, taking the ball earlier every year.",
+          "expected_visual_intent": "technical"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "carlos-alcaraz",
+          "text": "Alcaraz keeps finding another gear when the rally stretches long.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jannik-sinner",
+          "text": "Sinner keeps squeezing the court until there is nowhere left to hit.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "carlos-alcaraz",
+          "text": "He turns defense into attack faster than anyone else on tour.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jannik-sinner",
+          "text": "He makes the whole thing look methodical, almost solved in advance.",
+          "expected_visual_intent": "illustration"
+        }
+      ],
+      "name": "Alcaraz versus Sinner"
+    },
+    {
+      "beats": [
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jakub-mensik",
+          "expected_tone": "volatile",
+          "text": "Jakub Mensik is volatile, a chaos engine nobody can solve yet.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jakub-mensik",
+          "text": "One game he is dealing aces, the next a double fault arrives.",
+          "expected_visual_intent": "technical"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "jakub-mensik",
+          "text": "Six. He has won six straight meetings against the field this spring.",
+          "expected_visual_intent": "evidence"
+        }
+      ],
+      "name": "Mensik the chaos engine"
+    },
+    {
+      "beats": [
+        {
+          "expected_placeholder": null,
+          "expected_subject": "alexander-zverev",
+          "expected_tone": "controlled",
+          "text": "Alexander Zverev is methodical, a safe hold machine on serve.",
+          "expected_visual_intent": "illustration"
+        },
+        {
+          "expected_placeholder": null,
+          "expected_subject": "alexander-zverev",
+          "expected_tone": "controlled",
+          "text": "His accuracy is a shield, taking error out of the equation.",
+          "expected_visual_intent": "illustration"
+        }
+      ],
+      "name": "Zverev the hold machine"
+    }
+  ]
+}

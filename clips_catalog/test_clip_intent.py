@@ -1,6 +1,8 @@
 import unittest
 
-from clips_catalog.clip_intent import classify_beat, extract_intent
+from clips_catalog.clip_intent import (
+    VISUAL_INTENTS, classify_beat, classify_visual_intent, extract_intent,
+)
 
 
 class ClipIntentTests(unittest.TestCase):
@@ -28,6 +30,48 @@ class ClipIntentTests(unittest.TestCase):
         self.assertEqual("abstract", intent["category"])
         self.assertEqual(set(), intent["positive"])
         self.assertEqual(set(), intent["negative"])
+
+
+class VisualIntentTests(unittest.TestCase):
+    def test_each_intent(self):
+        cases = [
+            ("Zverev won two Grand Slams this year.", {}, "evidence"),
+            ("His serve is carrying him through service games.", {}, "illustration"),
+            ("Sinner is the king of the serve-plus-one winner.", {}, "technical"),
+            ("Alcaraz leads the head-to-head against Sinner.",
+             {"named_player_count": 2}, "comparison"),
+            ("Look at the weighted title totals on this chart.",
+             {"placeholder": "chart"}, "graphic"),
+            ("Zverev lifting the trophy in front of the crowd.", {}, "emotional"),
+        ]
+        for text, kwargs, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(expected, classify_visual_intent(text, **kwargs))
+                self.assertIn(expected, VISUAL_INTENTS)
+
+    def test_precedence(self):
+        # Graphic beats comparison; comparison beats technical; technical
+        # beats emotional; emotional beats evidence.
+        self.assertEqual("graphic", classify_visual_intent(
+            "This chart compares Alcaraz versus Sinner.", placeholder="chart",
+            named_player_count=2))
+        self.assertEqual("comparison", classify_visual_intent(
+            "Sinner's serve-plus-one is better than Alcaraz's return game.",
+            named_player_count=2))
+        self.assertEqual("technical", classify_visual_intent(
+            "His serve-plus-one winner brings the crowd to its feet under pressure."))
+        self.assertEqual("emotional", classify_visual_intent(
+            "He won the title and fell to his knees in tears."))
+        self.assertEqual("comparison", classify_visual_intent(
+            "Player A has seven titles and Player B has seven too.",
+            placeholder="blind_hook"))
+        self.assertEqual("evidence", classify_visual_intent(
+            "Agassi in 1999 remains the benchmark.", placeholder="historical",
+            named_player_count=1))
+
+    def test_empty_and_plain_text_are_illustration(self):
+        self.assertEqual("illustration", classify_visual_intent(""))
+        self.assertEqual("illustration", classify_visual_intent("Greatness is a state of mind."))
 
 
 if __name__ == "__main__":
