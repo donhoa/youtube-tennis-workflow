@@ -211,6 +211,7 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
     by_id = {candidate["clip_id"]: candidate for candidate in candidates}
     choices: dict[int, Optional[str]] = {}
     placeholders: dict[int, str] = {}
+    rationales: dict[int, str] = {}
     for entry in proposal["beats"]:
         if (
             not isinstance(entry, dict)
@@ -226,6 +227,9 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
             return fail("extra_beat")
         if "beat_text" in entry and entry["beat_text"] != expected[index]["beat_text"]:
             return fail("beat_text_changed")
+        rationale = entry.get("rationale")
+        if isinstance(rationale, str) and rationale.strip():
+            rationales[index] = rationale.strip()
         if entry.get("placeholder") is not None:
             if entry["placeholder"] not in _matcher().PLACEHOLDER_KINDS:
                 return fail("bad_placeholder")
@@ -257,7 +261,8 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
         return fail("boundary_repeat")
     if next_baseline is not None and ordered[-1] == next_baseline:
         return fail("boundary_repeat")
-    return {"ok": True, "reason": "", "choices": choices, "placeholders": placeholders}
+    return {"ok": True, "reason": "", "choices": choices, "placeholders": placeholders,
+            "rationales": rationales}
 
 
 def _choice_summary(rows):
@@ -370,7 +375,11 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
             choice = verdict["choices"][row["beat_index"]]
             if choice is None:
                 kind = verdict.get("placeholders", {}).get(row["beat_index"], "manual")
-                reason = row.get("placeholder_reason") or f"AI review left this beat empty ({kind})"
+                reason = (
+                    verdict.get("rationales", {}).get(row["beat_index"])
+                    or row.get("placeholder_reason")
+                    or f"AI review left this beat empty ({kind})"
+                )
                 new_rows.append(mt._empty_plan_row(
                     row["beat_index"], row["beat_text"], reason,
                     placeholder=kind, subject=row.get("intended_subject"),

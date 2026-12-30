@@ -466,6 +466,7 @@ class PlaceholderReviewTests(unittest.TestCase):
         self.assertEqual("ai_applied", plan["ai_review"]["sections"][0]["status"])
         row = plan["beats"][1]
         self.assertEqual("chart", row["placeholder"])
+        self.assertEqual("graphic is the visual", row["placeholder_reason"])
         self.assertIsNone(row["clip_id"])
         self.assertEqual(set(row), set(RESOLVE_PLAN_FIELDS))
 

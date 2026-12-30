@@ -40,7 +40,9 @@ Lua and FCPXML outputs, never as substituted clips; fill one by editing its `cli
 2. **Named-match specifics.** When analyzing a specific point from a named match, use footage
    of that point or leave the slot empty for the editor to source. For stats or a summary
    about a named match, use footage from that match or leave it empty. No other-match or
-   generic substitutes.
+   generic substitutes. Judge only from what the catalog metadata (descriptions, keywords,
+   tournament fields) actually confirms: if it cannot confirm the specific match, treat the
+   footage as unavailable and leave the slot empty.
 3. **Charts and graphics.** Leave beats devoted to explaining a chart or graphic empty; the
    graphic is the visual, full-screen with no clip underneath.
 4. **Aggregate stats and trends.** Prefer the named player doing the relevant action (e.g.
@@ -69,11 +71,15 @@ Lua and FCPXML outputs, never as substituted clips; fill one by editing its `cli
 - Prefer a fresh clip over reusing a clip from earlier in the video, even if the repeat is
   the better match. Adjacent repeats are never acceptable.
 - Fragment sentences ("Aces are the headline." "Six.") are rhetorical beats, not clip beats;
-  keep them under the neighboring sentence's clip.
-- Priority order: player identity first, then event/trophy context, then tone. Stroke and
+  they are grouped into the neighboring beat before matching. If one reaches you as its own
+  beat, do not spend a distinctive clip on it, and never repeat the adjacent beat's clip.
+- Priority order: player identity first; tone outweighs small event/context advantages but
+  never a wrong player or a named-match requirement. Stroke and
   surface matter only when the beat or the video's topic is about a shot (e.g. a serve video:
   serve, serve-plus-one, double fault, and return footage are distinct and should match
   literally).
 - When no good match exists for an ordinary beat, prefer a subject close-up/reaction over a
-  wrong-player or wrong-era action clip, and flag the beat as needing a clip rather than
-  silently filling it.
+  wrong-player or wrong-era action clip, and flag it in your rationale for that beat
+  (e.g. "no good match; stand-in close-up") rather than silently filling it. Reserve empty
+  placeholder slots for the beat types above; when you return a placeholder, put the reason
+  in your rationale — it is recorded as the beat's `placeholder_reason`.
