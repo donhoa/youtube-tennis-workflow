@@ -69,7 +69,40 @@ RESOLVE_PLAN_FIELDS = (
 )
 # Intentional empty slots (see clip_selection_rules.md). A placeholder row has
 # clip_id/resolved_path null until Don fills it manually in the QA plan.
-PLACEHOLDER_KINDS = ("chart", "injury", "historical", "blind_hook", "named_match", "manual")
+PLACEHOLDER_KINDS = (
+    "chart", "injury", "historical", "blind_hook", "named_match",
+    "sequence_missing", "manual",
+)
+# Rationale flag vocabulary (not placeholder kinds): a beat whose pronoun
+# antecedent is genuinely ambiguous still gets footage of the section
+# subject; Gemini flags it in the rationale instead of leaving a gap.
+RATIONALE_FLAGS = ("ambiguous_pronoun",)
+# Non-B-roll assets (branding/audio) are never selection candidates, even
+# if they leak into the catalog or a candidate list.
+_NON_BROLL = re.compile(
+    r"(?:^|[-_/ ])(?:logo|watermark|static[-_ ]card|title[-_ ]card|"
+    r"end[-_ ]card|audio[-_ ]stem|stem|sfx|sound[-_ ]effect)(?:$|[-_/ .])",
+    re.IGNORECASE,
+)
+
+
+def is_non_broll(*texts) -> bool:
+    """True when filename/tag text marks a logo/watermark/card/audio asset."""
+    haystack = " ".join(str(text) for text in texts if text)
+    return bool(_NON_BROLL.search(haystack.replace("\\", "/")))
+
+
+def candidate_full_point_sequence(candidate: dict) -> bool:
+    """Optional catalog flag: clip contains a full sequence from one point.
+
+    Read from a structured ``full_point_sequence`` field or a
+    ``full-point-sequence`` keyword/tag. Absence means unknown, not
+    ineligible: the current catalog carries no sequence tagging.
+    """
+    if candidate.get("full_point_sequence") is True:
+        return True
+    tags = {str(tag).casefold().replace("_", "-") for tag in candidate.get("tags", ())}
+    return "full-point-sequence" in tags
 # Debugging/explanatory only (see clip_intent.classify_visual_intent): what a
 # beat's visual is for. Never feeds scoring, shortlists, or AI acceptance.
 VISUAL_INTENTS = clip_intent.VISUAL_INTENTS
@@ -512,6 +545,12 @@ def load_clips(catalog_path: Path, fps: int) -> list[dict]:
         if not isinstance(raw_path, str) or not raw_path.strip():
             invalid.append(f"entry {record.get('clip_id', index)} has no relative_path/file_path")
             continue
+        if is_non_broll(raw_path, " ".join(_record_text_values(record, "keywords"))):
+            invalid.append(
+                f"entry {record.get('clip_id', index)} is a non-B-roll asset "
+                "(logo/watermark/card/audio), excluded"
+            )
+            continue
         media_path = Path(raw_path).expanduser()
         if not media_path.is_absolute():
             media_path = catalog_path.parent / media_path
@@ -550,6 +589,7 @@ def load_clips(catalog_path: Path, fps: int) -> list[dict]:
             "grand_slam": slam if isinstance(slam, str) else None,
             "players": [str(item) for item in players if isinstance(item, str)],
             "actions": _record_text_values(record, "actions"),
+            "full_point_sequence": _record_value(record, "full_point_sequence") is True,
         }
         scoring_record = {**record, "relative_path": str(media_path)}
         clip["_scoring_candidate"], _ = _resolve_candidate(scoring_record, index, media_path.parent)
@@ -735,6 +775,30 @@ def detect_placeholder(text: str, catalog_players: set, catalog_slams: set,
     return None
 
 
+def sequence_missing_placeholder(text: str, candidates: list[dict],
+                                 subject: Optional[str] = None) -> Optional[tuple[str, str]]:
+    """Conservative sequence_missing detection.
+
+    Only fires when the catalog actually uses ``full_point_sequence``
+    tagging (some clip is flagged) and no flagged clip fits the beat's
+    subject. With no sequence tagging at all, sequence beats match
+    normally and Gemini may still propose the placeholder in review;
+    unflagged clips are never made ineligible by absence of the flag.
+    """
+    if "serve-plus-one" not in clip_style.beat_actions(text):
+        return None
+    flagged = [item for item in candidates if candidate_full_point_sequence(item)]
+    if not flagged:
+        return None
+    if any(not subject or subject in item.get("players", ()) for item in flagged):
+        return None
+    return (
+        "sequence_missing",
+        "sequence beat with no full-point-sequence clip for the subject; "
+        "leave empty for manual editing",
+    )
+
+
 def visual_intent_for(text: str, placeholder: Optional[str] = None,
                       section_text: Optional[str] = None) -> str:
     """Deterministic visual-intent label for a beat (debugging only)."""
@@ -843,6 +907,13 @@ def score_candidates(text: str, target_duration_sec: Optional[float], clips: lis
             "shot_types": data.get("shot_types", set()),
             "tones": data.get("tones", set()),
             "style_actions": data.get("style_actions", set()),
+            "full_point_sequence": bool(
+                clip.get("full_point_sequence")
+                or "full-point-sequence" in {
+                    str(tag).casefold().replace("_", "-")
+                    for tag in clip.get("keywords", ())
+                }
+            ),
             "_clip": clip,
         })
     ranked = _rank_resolve_candidates(
@@ -1493,6 +1564,14 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
     ):
         tags.extend(_record_text_values(record, key))
     description = _first_metadata_text(record, "description") or ""
+    if is_non_broll(raw_path, " ".join(tags)):
+        return None, {
+            "clip_id": clip_id,
+            "source_path": raw_path,
+            "resolved_path": str(resolved),
+            "exists_on_disk": True,
+            "reason": "non-B-roll asset (logo/watermark/card/audio) excluded",
+        }
     searchable_text = " ".join([description, *players, *tags, resolved.name])
     text_features = _text_features(searchable_text)
     normalized_players = {_normalize_slug(player) for player in players}
@@ -1533,6 +1612,11 @@ def _resolve_candidate(record: dict, index: int, media_root: Path) -> tuple[Opti
             if angle in searchable_text.casefold().replace("_", "-")
         },
         "tags": {tag.casefold().replace("_", "-") for tag in tags},
+        "full_point_sequence": (
+            _record_value(record, "full_point_sequence") is True
+            or any(tag.casefold().replace("_", "-") == "full-point-sequence"
+                   for tag in tags)
+        ),
     }
     candidate.update(clip_style.infer_style(
         searchable_text,
@@ -1660,6 +1744,7 @@ STYLE_TONE_BONUS = 6            # archetype tone match (capped)
 STYLE_TONE_OPPOSITE_PENALTY = 3
 STYLE_ACTION_BONUS = 5          # shot-topic action match (serve, return, ...)
 STYLE_SPECIFIC_ACTION_PENALTY = 4  # beat names serve-plus-one/double-fault, clip lacks it
+STYLE_SEQUENCE_BONUS = 8         # full_point_sequence clip on a sequence beat
 # Reuse: a catalog clip is a pre-cut segment, so clip identity is moment
 # identity. Finished edits reuse sources constantly but never the same
 # moment, so only exact-clip reuse is penalized (flat per previous use,
@@ -1682,8 +1767,10 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
     previous = history[-1] if history else None
     available = [
         candidate for candidate in candidates
-        if allow_previous or previous is None
-        or candidate["clip_id"] != _history_clip_id(previous)
+        if not is_non_broll(candidate.get("resolved_path"),
+                            " ".join(sorted(candidate.get("tags", ()))))
+        and (allow_previous or previous is None
+             or candidate["clip_id"] != _history_clip_id(previous))
     ]
     ranked = []
     trophy_beat = clip_style.is_trophy_beat(beat_text)
@@ -1785,6 +1872,11 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
                     f"-{STYLE_TONE_OPPOSITE_PENALTY}"
                 )
         candidate_actions = set(candidate.get("style_actions") or ())
+        if "serve-plus-one" in wanted_actions and candidate_full_point_sequence(candidate):
+            # Strong preference, not an eligibility gate: unflagged clips
+            # stay eligible (the catalog may carry no sequence tagging).
+            score += STYLE_SEQUENCE_BONUS
+            candidate_actions |= {"serve-plus-one", "serve"}
         if wanted_actions and candidate_actions:
             score += STYLE_ACTION_BONUS * len(wanted_actions & candidate_actions)
             specific = wanted_actions & {"serve-plus-one", "double-fault"}
@@ -2146,6 +2238,7 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         catalog_slams |= _text_features(item.get("tournament") or "")["slams"]
     placeholders = [
         detect_placeholder(text, catalog_players, catalog_slams, is_first_beat=index == 1)
+        or sequence_missing_placeholder(text, candidates, subjects[index - 1])
         for index, text in enumerate(beats, 1)
     ]
     # Graphic unit is the section span, not the beat: consecutive chart

@@ -9,6 +9,11 @@ from clips_catalog import ai_section_review as ai
 from clips_catalog.generate_resolve_timeline import render_lua
 from clips_catalog.match_timeline import (
     MAX_OVERRUN_SEC,
+    PLACEHOLDER_KINDS,
+    RATIONALE_FLAGS,
+    _rank_resolve_candidates,
+    is_non_broll,
+    sequence_missing_placeholder,
     apply_planned_timing,
     build_resolve_plan,
     choose_combination,
@@ -243,6 +248,105 @@ class LuaTests(unittest.TestCase):
         self.assertNotIn("targetDuration = 2.0", lua)
         self.assertIn("{ gap = 1.25,", lua)
         self.assertIn("clip.gap", lua)
+
+
+
+class GeminiPatchTests(unittest.TestCase):
+    """Gemini wording patch: non-B-roll guard, sequence flag/kind."""
+
+    def _candidates(self, root, records):
+        media = root / "media"
+        media.mkdir()
+        for record in records:
+            (media / record["relative_path"]).touch()
+        catalog = root / "catalog.json"
+        catalog.write_text(json.dumps({"clips": records}), encoding="utf-8")
+        return load_resolve_candidates(catalog, media, "all")
+
+    def test_non_broll_assets_excluded_from_candidates(self):
+        self.assertTrue(is_non_broll("smash-talk-logo.png"))
+        self.assertTrue(is_non_broll("clips/watermark_card.mp4"))
+        self.assertTrue(is_non_broll("audio/music-stem.wav"))
+        self.assertFalse(is_non_broll("sinner-rally.mp4", "close-up"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            records = [
+                {"clip_id": "logo", "relative_path": "channel-logo.mp4",
+                 "players": ["jannik-sinner"], "duration_sec": 2.0,
+                 "description": "Sinner logo card."},
+                {"clip_id": "rally", "relative_path": "rally.mp4",
+                 "players": ["jannik-sinner"], "duration_sec": 2.0,
+                 "description": "Sinner rally."},
+            ]
+            candidates, missing = self._candidates(Path(temp_dir), records)
+            self.assertEqual(["rally"], [c["clip_id"] for c in candidates])
+            self.assertTrue(any("non-B-roll" in m["reason"] for m in missing))
+
+    def test_full_point_sequence_flag_is_strong_preference_not_gate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            records = [
+                {"clip_id": "plain", "relative_path": "plain.mp4",
+                 "players": ["jannik-sinner"], "duration_sec": 3.0,
+                 "description": "Sinner serve-plus-one winner."},
+                {"clip_id": "flagged", "relative_path": "flagged.mp4",
+                 "players": ["jannik-sinner"], "duration_sec": 3.0,
+                 "description": "Sinner serve-plus-one winner.",
+                 "metadata": {"full_point_sequence": True}},
+            ]
+            candidates, _ = self._candidates(Path(temp_dir), records)
+            ranked = _rank_resolve_candidates(
+                "His serve-plus-one is a weapon.", candidates, [],
+                subject="jannik-sinner",
+            )
+            # Flagged clip wins; unflagged clip remains eligible (ranked).
+            self.assertEqual(
+                ["flagged", "plain"],
+                [item["candidate"]["clip_id"] for item in ranked],
+            )
+
+    def test_sequence_missing_kind_and_conservative_detection(self):
+        self.assertIn("sequence_missing", PLACEHOLDER_KINDS)
+        # ambiguous_pronoun is a rationale flag, never a placeholder kind.
+        self.assertIn("ambiguous_pronoun", RATIONALE_FLAGS)
+        self.assertNotIn("ambiguous_pronoun", PLACEHOLDER_KINDS)
+        beat = "His serve-plus-one is a weapon."
+        # No sequence tagging anywhere: match normally, no placeholder.
+        self.assertIsNone(sequence_missing_placeholder(
+            beat, [{"players": {"jannik-sinner"}, "tags": set()}],
+            "jannik-sinner"))
+        # Tagging exists but only for another player: placeholder.
+        flagged_other = [{"players": {"carlos-alcaraz"},
+                          "full_point_sequence": True, "tags": set()}]
+        kind, _ = sequence_missing_placeholder(beat, flagged_other, "jannik-sinner")
+        self.assertEqual("sequence_missing", kind)
+        # Flagged clip for the subject: no placeholder.
+        flagged_subject = [{"players": {"jannik-sinner"},
+                            "full_point_sequence": True, "tags": set()}]
+        self.assertIsNone(sequence_missing_placeholder(
+            beat, flagged_subject, "jannik-sinner"))
+
+    def test_ai_prompt_carries_gemini_patch_guards(self):
+        payload = ai.build_section_payload(
+            "script",
+            {"section_id": "s1", "section_name": "Hook",
+             "first_beat_index": 1, "last_beat_index": 1},
+            [{"section_id": "s1", "section_name": "Hook",
+              "first_beat_index": 1, "last_beat_index": 1}],
+            [{"beat_index": 1, "beat_text": "He beat him.",
+              "clip_id": "c1", "clips": [{"clip_id": "c1"}],
+              "target_duration_sec": 2.0, "available_duration_sec": 2.0,
+              "section_role": "hook", "placeholder": None,
+              "intended_subject": "jannik-sinner",
+              "visual_intent": "illustration"}],
+            [{"clip_id": "c1", "description": "rally", "tags": set(),
+              "player": "jannik-sinner", "stroke": None,
+              "tournament": None, "surface": None, "duration_sec": 2.0}],
+            "rules", {}, shortlists={1: ["c1"]},
+        )
+        instructions = payload["instructions"]
+        for phrase in ("never B-roll candidates", "ONLY to ordinary",
+                       "ambiguous_pronoun", "verdict subject",
+                       "sequence_missing", "never layer B-roll under"):
+            self.assertIn(phrase, instructions)
 
 
 if __name__ == "__main__":

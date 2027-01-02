@@ -178,7 +178,7 @@ def classify_visual_intent(text: str, placeholder: str = None,
         return "emotional"
     lowered = text.casefold()
     if (
-        placeholder in {"historical", "named_match"}
+        placeholder in {"historical", "named_match", "sequence_missing"}
         or _EVIDENCE_CUE.search(text)
         or any(term in lowered for term in _EVENT_TERMS)
     ):
