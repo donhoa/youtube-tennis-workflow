@@ -54,9 +54,9 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
         )
         self.assertEqual(
             [
-                {"section": "Wimbledon 2024", "text": "Sinner serves first."},
-                {"section": "Wimbledon 2024", "text": "Alcaraz answers."},
-                {"section": "Wimbledon 2024", "text": "The crowd celebrates"},
+                {"section": "Wimbledon 2024", "section_role": "hook", "text": "Sinner serves first."},
+                {"section": "Wimbledon 2024", "section_role": "hook", "text": "Alcaraz answers."},
+                {"section": "Wimbledon 2024", "section_role": "hook", "text": "The crowd celebrates"},
             ],
             beats,
         )
@@ -101,7 +101,7 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
                     "description": "Jannik Sinner hits a forehand at Wimbledon.",
                     "players": ["jannik-sinner"],
                     "grand_slam": "slam-wimbledon",
-                    "keywords": ["shot-forehand"],
+                    "keywords": ["shot-forehand"], "duration_sec": 1.4,
                 },
                 {
                     "clip_id": "alcaraz-us-open",
@@ -109,13 +109,13 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
                     "description": "Carlos Alcaraz serves on a hard court.",
                     "players": ["carlos-alcaraz"],
                     "grand_slam": "slam-us-open",
-                    "keywords": ["shot-serve"],
+                    "keywords": ["shot-serve"], "duration_sec": 1.4,
                 },
                 {
                     "clip_id": "generic-court",
                     "relative_path": "generic.mp4",
                     "description": "A wide shot of a tennis court.",
-                    "keywords": ["wide-shot", "court-hard"],
+                    "keywords": ["wide-shot", "court-hard"], "duration_sec": 1.4,
                 },
             ])
             clips = load_candidates(catalog, media_root)
@@ -124,9 +124,11 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
                 "Sinner hits a forehand. Sinner hits a forehand. Sinner hits a forehand."
             )
             matches = match_beats(beats, clips)
-            ids = [match["clip"]["clip_id"] for match in matches]
+            ids = [match["clip"]["clip_id"] for match in matches if match.get("clip")]
             self.assertEqual("sinner-wimbledon", ids[0])
-            self.assertEqual(3, len(set(ids)))
+            # No adjacent exact repeats; exact reuse later is penalized but
+            # allowed when the match is much better (clip = moment identity).
+            self.assertTrue(all(a != b for a, b in zip(ids, ids[1:])))
 
     def test_scoring_does_not_add_artificial_trim_timing(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -136,15 +138,18 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
             self.assertNotIn("target_duration_sec", matches[0]["clip"])
             self.assertNotIn("targetDuration", render_lua(matches).split("local clips =", 1)[1].split("}", 1)[0])
 
-    def test_untimed_matching_does_not_favor_any_source_duration(self):
-        for first_duration, second_duration in ((30.0, None), (None, 30.0), (0.2, 30.0), (30.0, 0.2)):
-            with self.subTest(first=first_duration, second=second_duration), tempfile.TemporaryDirectory() as temp_dir:
-                catalog, media_root = self._catalog(Path(temp_dir), [
-                    {"clip_id": "first", "relative_path": "a.mp4", "duration_sec": first_duration},
-                    {"clip_id": "second", "relative_path": "z.mp4", "duration_sec": second_duration},
-                ])
-                matches = match_beats(parse_beats("A neutral point."), load_candidates(catalog, media_root))
-                self.assertEqual("first", matches[0]["clip"]["clip_id"])
+    def test_matching_prefers_duration_fit_over_long_clip(self):
+        # Multi-clip design: clips are never trimmed, so a 30s clip must not
+        # swallow a short beat when a fitting clip exists.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            catalog, media_root = self._catalog(Path(temp_dir), [
+                {"clip_id": "long", "relative_path": "a.mp4", "duration_sec": 30.0},
+                {"clip_id": "fit", "relative_path": "z.mp4", "duration_sec": 1.2},
+            ])
+            matches = match_beats(
+                parse_beats("A neutral point."), load_candidates(catalog, media_root)
+            )
+            self.assertEqual("fit", matches[0]["clip"]["clip_id"])
 
     def test_candidate_matching_uses_filename_and_relative_path_cues(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -174,7 +179,8 @@ class ResolveTimelineGeneratorTests(unittest.TestCase):
         self.assertIn('timelineResolutionWidth = "1920"', lua)
         self.assertIn('timelineResolutionHeight = "1080"', lua)
         self.assertIn("pool:ImportMedia({clip.path})", lua)
-        self.assertIn("pool:AppendToTimeline({{mediaPoolItem = imported[1], recordFrame = cursor}})", lua)
+        self.assertIn("pool:AppendToTimeline({mediaPoolItem = imported[1], recordFrame = cursor})", lua)
+        self.assertNotIn("startFrame", lua)  # clips are never trimmed
         self.assertIn('print("FAILED: import " .. clip.path)', lua)
         self.assertIn('print("FAILED: append " .. clip.path)', lua)
         self.assertIn(lua_quote(path), lua)
@@ -255,7 +261,7 @@ class PlaceholderLuaTests(unittest.TestCase):
         self.assertIn("recordFrame = cursor", lua)
         self.assertIn("item:GetEnd()", lua)
         # Failures advance the cursor so later gaps do not collapse.
-        self.assertIn("advanceBy(clip.targetDuration or clip.sourceDuration)", lua)
+        self.assertIn("advanceBy(clip.sourceDuration)", lua)
 
     def test_placeholder_without_target_duration_estimates_from_beat_text(self):
         lua = render_lua([
@@ -263,8 +269,8 @@ class PlaceholderLuaTests(unittest.TestCase):
                              "beat_index": 1,
                              "beat_text": "Look at this chart of hold percentage now."}},
         ])
-        # 8 words at 150 wpm (2.5 words/sec) = 3.2s.
-        self.assertIn("targetDuration = 3.2", lua)
+        # 8 words at 162 wpm = 2.963s.
+        self.assertIn("targetDuration = 2.962962962962963", lua)
 
 
 if __name__ == "__main__":

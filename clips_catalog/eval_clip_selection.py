@@ -84,11 +84,15 @@ def evaluate(golden: dict) -> dict:
             placeholder_fp += 1
         elif expected_placeholder:
             placeholder_fn += 1
-        chosen = by_id.get(row["clip_id"]) if row["clip_id"] else None
+        chosen_clips = [
+            by_id[clip["clip_id"]] for clip in row.get("clips") or []
+            if clip["clip_id"] in by_id
+        ] or ([by_id[row["clip_id"]]] if row["clip_id"] in by_id else [])
+        chosen = chosen_clips[0] if chosen_clips else None
         expected_subject = label.get("expected_subject")
         if expected_subject and not expected_placeholder:
             subject_total += 1
-            if chosen and expected_subject in chosen["players"]:
+            if any(expected_subject in clip["players"] for clip in chosen_clips):
                 subject_correct += 1
             ranked = mt._rank_resolve_candidates(
                 row["beat_text"], candidates, history,
@@ -105,13 +109,16 @@ def evaluate(golden: dict) -> dict:
             intent_total += 1
             if row.get("visual_intent") == label["expected_visual_intent"]:
                 intent_correct += 1
-        if label.get("expected_tone") and chosen:
+        if label.get("expected_tone") and chosen_clips:
             tone_total += 1
-            if label["expected_tone"] in chosen.get("tones", set()):
+            if any(label["expected_tone"] in clip.get("tones", set())
+                   for clip in chosen_clips):
                 tone_correct += 1
         if label.get("expected_moment_type"):
             moment_total += 1
-            chosen_moments = set(chosen.get("moment_types", set())) if chosen else set()
+            chosen_moments = set().union(
+                *(clip.get("moment_types", set()) for clip in chosen_clips)
+            ) if chosen_clips else set()
             if label["expected_moment_type"] in chosen_moments:
                 moment_correct += 1
             trophy_moment_sequence.append(chosen_moments)
@@ -126,8 +133,7 @@ def evaluate(golden: dict) -> dict:
             "expected_visual_intent": label.get("expected_visual_intent"),
             "actual_visual_intent": row.get("visual_intent"),
         })
-        if chosen:
-            history.append(chosen)
+        history.extend(chosen_clips)
     alternation_pairs = alternation_ok = 0
     for first, second in zip(trophy_moment_sequence, trophy_moment_sequence[1:]):
         if first and second:

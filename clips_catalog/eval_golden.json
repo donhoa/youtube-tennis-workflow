@@ -3,7 +3,7 @@
     {
       "clip_id": "fritz-win",
       "description": "Fritz winning moment on match point, relentless fist pump",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "winning-moment",
         "relentless"
@@ -16,7 +16,7 @@
     {
       "clip_id": "fritz-lift",
       "description": "Fritz lifts the trophy in the trophy ceremony, relentless season",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "trophy-lift",
         "relentless"
@@ -32,7 +32,7 @@
       ],
       "clip_id": "fritz-ace",
       "description": "Fritz booming ace down the middle, close-up reaction",
-      "duration_sec": 5.0,
+      "duration_sec": 4.0,
       "keywords": [
         "shot-serve",
         "close-up",
@@ -45,7 +45,7 @@
     {
       "clip_id": "fritz-rally",
       "description": "Fritz baseline rally in a wide shot",
-      "duration_sec": 8.0,
+      "duration_sec": 2.5,
       "keywords": [
         "rally",
         "wide-shot"
@@ -61,7 +61,7 @@
       ],
       "clip_id": "sinner-plus-one",
       "description": "Sinner serve-plus-one forehand winner, controlled and methodical",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "serve-plus-one",
         "controlled"
@@ -73,7 +73,7 @@
     {
       "clip_id": "sinner-lift",
       "description": "Sinner lifts the trophy, calm and composed",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "trophy-lift",
         "controlled"
@@ -86,7 +86,7 @@
     {
       "clip_id": "sinner-closeup",
       "description": "Sinner close-up reaction, controlled focus between points",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "close-up",
         "reaction",
@@ -103,7 +103,7 @@
       ],
       "clip_id": "sinner-backhand",
       "description": "Sinner redirected backhand return winner",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "shot-backhand",
         "shot-return"
@@ -118,7 +118,7 @@
       ],
       "clip_id": "alcaraz-forehand",
       "description": "Alcaraz explosive forehand winner, triumphant roar",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "shot-forehand",
         "explosive",
@@ -131,7 +131,7 @@
     {
       "clip_id": "alcaraz-lift",
       "description": "Alcaraz lifts the trophy, triumphant celebration",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "trophy-lift",
         "triumphant"
@@ -144,7 +144,7 @@
     {
       "clip_id": "alcaraz-closeup",
       "description": "Alcaraz close-up reaction after a long rally",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "close-up",
         "reaction"
@@ -159,7 +159,7 @@
       ],
       "clip_id": "zverev-serve",
       "description": "Zverev methodical safe serve into the backhand, controlled",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "shot-serve",
         "controlled"
@@ -174,7 +174,7 @@
       ],
       "clip_id": "zverev-backhand",
       "description": "Zverev steady backhand rally, measured and calm",
-      "duration_sec": 8.0,
+      "duration_sec": 4.0,
       "keywords": [
         "shot-backhand",
         "controlled"
@@ -189,7 +189,7 @@
       ],
       "clip_id": "mensik-serve",
       "description": "Mensik explosive booming ace, volatile chaos energy",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "shot-serve",
         "explosive",
@@ -202,7 +202,7 @@
     {
       "clip_id": "mensik-double",
       "description": "Mensik double fault at a bad moment, volatile and erratic",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "double-fault",
         "volatile"
@@ -214,7 +214,7 @@
     {
       "clip_id": "mensik-celebration",
       "description": "Mensik wild celebration, chaotic fist pump to the crowd",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "celebration",
         "volatile"
@@ -226,7 +226,7 @@
     {
       "clip_id": "crowd",
       "description": "Crowd in the stands erupting",
-      "duration_sec": 5.0,
+      "duration_sec": 2.5,
       "keywords": [
         "crowd"
       ],
@@ -235,7 +235,7 @@
     {
       "clip_id": "stadium",
       "description": "Wide shot of the stadium at night",
-      "duration_sec": 6.0,
+      "duration_sec": 3.0,
       "keywords": [
         "stadium",
         "wide-shot"

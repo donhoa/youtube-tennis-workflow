@@ -2,6 +2,7 @@
 """Match scripted tennis beats to local clips and produce QA plans or FCPXML."""
 
 import argparse
+import itertools
 import importlib
 import json
 import math
@@ -57,6 +58,14 @@ RESOLVE_PLAN_FIELDS = (
     "placeholder_reason",
     "intended_subject",
     "visual_intent",
+    "clips",
+    "section_role",
+    "available_duration_sec",
+    "planned_start_sec",
+    "planned_duration_sec",
+    "gap_sec",
+    "overrun_sec",
+    "placeholder_group",
 )
 # Intentional empty slots (see clip_selection_rules.md). A placeholder row has
 # clip_id/resolved_path null until Don fills it manually in the QA plan.
@@ -65,18 +74,47 @@ PLACEHOLDER_KINDS = ("chart", "injury", "historical", "blind_hook", "named_match
 # beat's visual is for. Never feeds scoring, shortlists, or AI acceptance.
 VISUAL_INTENTS = clip_intent.VISUAL_INTENTS
 NEW_PLAN_FIELDS = ("placeholder", "placeholder_reason", "intended_subject", "visual_intent")
+MULTI_CLIP_FIELDS = (
+    "clips", "section_role", "available_duration_sec", "planned_start_sec",
+    "planned_duration_sec", "gap_sec", "overrun_sec", "placeholder_group",
+)
+# Multi-clip beat matching (Copilot design, catalog-validated): catalog clips
+# are pre-cut segments with natural lengths and are never trimmed; a beat
+# uses the best combination of 1-3 clips whose total duration fits the
+# narration estimate, with at most ~1s overrun carried into the next beat.
+NARRATION_WPM = 162
+MAX_CLIPS_PER_BEAT = 3
+MAX_OVERRUN_SEC = 1.0
+GAP_WARN_SEC = 1.5
+COMBINATION_SHORTLIST = 20
+# Soft pacing preference by section role (seconds per shot). Hard windows
+# fail against the real catalog, so this only nudges combination scoring.
+PACING_RANGES = {"hook": (1.5, 2.0), "analysis": (3.0, 4.0), "final": (2.0, 3.0)}
+
+
+def section_role(index: int, count: int) -> str:
+    """First section hooks, last closes, middle analyzes; one section hooks."""
+    if count <= 1 or index == 0:
+        return "hook"
+    if index == count - 1:
+        return "final"
+    return "analysis"
 # Plans written before `description`/placeholder fields existed remain valid
 # input for --from-plan; these legacy shapes exclude the newer fields.
 LEGACY_RESOLVE_PLAN_FIELDS = tuple(
     f for f in RESOLVE_PLAN_FIELDS
-    if f not in {"description", "target_duration_sec", *NEW_PLAN_FIELDS}
+    if f not in {"description", "target_duration_sec", *NEW_PLAN_FIELDS, *MULTI_CLIP_FIELDS}
 )
 PRE_DURATION_PLAN_FIELDS = tuple(
-    f for f in RESOLVE_PLAN_FIELDS if f != "target_duration_sec" and f not in NEW_PLAN_FIELDS
+    f for f in RESOLVE_PLAN_FIELDS
+    if f != "target_duration_sec" and f not in NEW_PLAN_FIELDS and f not in MULTI_CLIP_FIELDS
 )
 PRE_DESCRIPTION_PLAN_FIELDS = tuple(
-    f for f in RESOLVE_PLAN_FIELDS if f != "description" and f not in NEW_PLAN_FIELDS
+    f for f in RESOLVE_PLAN_FIELDS
+    if f != "description" and f not in NEW_PLAN_FIELDS and f not in MULTI_CLIP_FIELDS
 )
+# One-clip plans written before multi-clip matching (all then-current fields).
+PRE_MULTI_CLIP_FIELDS = tuple(f for f in RESOLVE_PLAN_FIELDS if f not in MULTI_CLIP_FIELDS)
 SLAM_TERMS = {
     "slam-australian-open": ("australian open", "australia open"),
     "slam-french-open": ("french open", "roland garros"),
@@ -306,7 +344,24 @@ def group_fragments(beats: list[str]) -> list[str]:
     return grouped
 
 
-def split_beats(text: str) -> list[str]:
+def _named_player_list_items(beat: str) -> Optional[list[str]]:
+    """Split a list naming several players into per-item beats.
+
+    Finished edits cut per item when list items are named players with era
+    footage (Zverev benchmark montage); other lists hold one clip. Only a
+    comma list with at least two known players and short items splits.
+    """
+    if beat.count(",") < 2 or len(_known_entities_ordered(beat)) < 2:
+        return None
+    items = [item.strip(" .") for item in re.split(r",|\band\b", beat) if item.strip(" .")]
+    if len(items) < 3 or any(len(TOKEN.findall(item)) > 8 for item in items):
+        return None
+    if sum(1 for item in items if _known_entities(item)) < 2:
+        return None
+    return items
+
+
+def split_beats(text: str, group: bool = True) -> list[str]:
     protected = re.sub(
         r"\bu\.\s*s\.",
         lambda match: match.group(0).replace(".", "\ue000"),
@@ -326,7 +381,15 @@ def split_beats(text: str) -> list[str]:
         start = match.end()
     beats.append(protected[start:])
     beats = [part.replace("\ue000", ".").strip() for part in beats if part.strip()]
-    return group_fragments(beats) or [text.strip()]
+    expanded: list[str] = []
+    for beat in beats:
+        items = _named_player_list_items(beat)
+        expanded.extend(items if items else [beat])
+    # Fragment grouping is a body/graphic rule: hook fragments may take
+    # their own quick cut, so the hook section passes group=False.
+    if group:
+        expanded = group_fragments(expanded)
+    return expanded or [text.strip()]
 
 
 def probe_duration_sec(path: Path) -> float:
@@ -838,6 +901,13 @@ def _public_candidate(candidate: dict) -> dict:
 
 
 def match_beats(sections: list[Section], clips: list[dict], fps: int) -> tuple[list[dict], int]:
+    """FCPXML-mode matching: 1-3 untrimmed clips per beat, gaps explicit.
+
+    Beat target comes from the section voiceover allocation; overrun is
+    carried into the next beat's available time within the section, short
+    combinations leave a gap element, and consecutive chart beats merge
+    into one placeholder gap.
+    """
     beats = []
     timeline_frame = 0
     usage: dict[str, int] = {}
@@ -848,65 +918,130 @@ def match_beats(sections: list[Section], clips: list[dict], fps: int) -> tuple[l
     for clip in clips:
         catalog_players |= {_normalize_slug(player) for player in clip.get("players", [])}
         catalog_slams |= clip["features"]["slams"]
+    by_path = {clip["file_path"]: clip for clip in clips}
     beat_number = 0
-    for section in sections:
-        section_beats = split_beats(section.text)
+    for section_index, section in enumerate(sections):
+        role = section_role(section_index, len(sections))
+        section_beats = split_beats(section.text, group=section_index != 0)
         tracker.start_section(section_beats)
         frame_lengths = allocate_frames(section_beats, section.audio_duration_sec, fps)
+        placeholders = []
+        subjects = []
+        for text in section_beats:
+            subjects.append(tracker.intended_subject(text))
+            placeholders.append(detect_placeholder(
+                text, catalog_players, catalog_slams,
+                is_first_beat=beat_number + len(placeholders) + 1 == 1,
+            ))
+        groups: list[Optional[str]] = [None] * len(section_beats)
+        index = 0
+        while index < len(section_beats):
+            if placeholders[index] and placeholders[index][0] == "chart":
+                end = index
+                while end + 1 < len(section_beats) and placeholders[end + 1] \
+                        and placeholders[end + 1][0] == "chart":
+                    end += 1
+                if end > index:
+                    for member in range(index, end + 1):
+                        groups[member] = f"chart-group-{section_index}-{index}"
+                index = end + 1
+            else:
+                index += 1
         section_start = timeline_frame
+        narration_frames = 0
+        planned_frames = 0
         for index, (text, frame_length) in enumerate(zip(section_beats, frame_lengths), 1):
             beat_number += 1
             target_duration = frame_length / fps
-            subject = tracker.intended_subject(text)
-            placeholder = detect_placeholder(
-                text, catalog_players, catalog_slams, is_first_beat=beat_number == 1,
-            )
+            available = max(0.5, target_duration - (planned_frames - narration_frames) / fps)
+            subject = subjects[index - 1]
+            placeholder = placeholders[index - 1]
+            chosen_clips: list[dict] = []
+            ranked: list[dict] = []
+            gap_sec = 0.0
+            overrun_sec = 0.0
             if placeholder:
-                ranked, chosen, source_frames, segments = [], None, 0, []
+                planned_duration = available
+                gap_sec = available
             else:
                 ranked = score_candidates(
-                    text, target_duration, clips, usage, subject=subject,
+                    text, None, clips, usage, subject=subject,
                     history=history, is_hook=beat_number == 1,
                     section_text=section.name,
                 )
-                chosen = ranked[0]
-                usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
-                history.append({"clip_id": chosen["file_path"], **chosen})
-                source_frames = next(
-                    item["source_frames"] for item in clips if item["file_path"] == chosen["file_path"]
+                # score_candidates ranks by relevance; combination choice
+                # owns duration fit. Adapt to ranked-item shape.
+                items = [{
+                    "candidate": {
+                        "clip_id": item["file_path"], "resolved_path": item["file_path"],
+                        "duration_sec": item["duration_sec"],
+                        "players": {_normalize_slug(player) for player in
+                                    by_path[item["file_path"]].get("players", [])},
+                        "_public": item,
+                    },
+                    "score": item["score"], "penalties": [],
+                } for item in ranked]
+                combination = choose_combination(
+                    items, available, role=role, subject=subject, beat_text=text,
+                    previous_clip_id=_history_clip_id(history[-1]) if history else None,
                 )
-                full_segments, remainder = divmod(frame_length, source_frames)
-                segments = [{"in_frame": 0, "duration_frames": source_frames} for _ in range(full_segments)]
-                if remainder:
-                    segments.append({"in_frame": 0, "duration_frames": remainder})
-                if not segments:
-                    segments = [{"in_frame": 0, "duration_frames": frame_length}]
+                if combination is None:
+                    placeholder = ("manual", "no usable catalog clips for this beat")
+                    planned_duration = available
+                    gap_sec = available
+                else:
+                    chosen_clips = [item["candidate"]["_public"] for item in combination["items"]]
+                    for chosen in chosen_clips:
+                        usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
+                        history.append({"clip_id": chosen["file_path"], **chosen})
+                    gap_sec = combination["gap_sec"]
+                    overrun_sec = combination["overrun_sec"]
+                    planned_duration = combination["total_duration_sec"] + gap_sec
+            planned_frame_length = max(1, round(planned_duration * fps))
             start = timeline_frame
-            timeline_frame += frame_length
+            timeline_frame += planned_frame_length
+            narration_frames += frame_length
+            planned_frames += planned_frame_length
+            chosen = chosen_clips[0] if chosen_clips else None
+            segments = [{
+                "file_path": item["file_path"],
+                "duration_frames": max(1, round(item["duration_sec"] * fps)),
+                "duration_sec": item["duration_sec"],
+            } for item in chosen_clips]
             beats.append({
                 "beat_id": f"{section.section_id}-beat-{index:03d}",
                 "section_id": section.section_id,
                 "section_name": section.name,
+                "section_role": role,
                 "audio_path": str(section.audio_path),
                 "script_text": text,
-                "duration_frames": frame_length,
-                "duration_sec": target_duration,
+                "duration_frames": planned_frame_length,
+                "duration_sec": planned_duration,
+                "target_duration_sec": target_duration,
+                "available_duration_sec": available,
+                "gap_sec": gap_sec,
+                "overrun_sec": overrun_sec,
                 "start_frame": start,
                 "end_frame": timeline_frame,
                 "start_sec": start / fps,
                 "end_sec": timeline_frame / fps,
                 "chosen": _public_candidate(chosen) if chosen else None,
+                "chosen_clips": [_public_candidate(item) for item in chosen_clips],
                 "placeholder": placeholder[0] if placeholder else None,
                 "placeholder_reason": placeholder[1] if placeholder else None,
+                "placeholder_group": groups[index - 1],
                 "intended_subject": subject,
                 "visual_intent": visual_intent_for(
                     text, placeholder[0] if placeholder else None, section.name,
                 ),
                 "in_sec": 0,
-                "out_sec": min(frame_length, source_frames) / fps if chosen else target_duration,
-                "source_frames": source_frames,
+                "out_sec": chosen["duration_sec"] if chosen else target_duration,
+                "source_frames": chosen["source_frames"] if chosen else 0,
                 "segments": segments,
-                "runner_ups": [_public_candidate(candidate) for candidate in ranked[1:4]],
+                "runner_ups": [
+                    _public_candidate(candidate) for candidate in ranked
+                    if candidate not in chosen_clips
+                ][:3],
                 "review_notes": [],
                 "review_flags": [],
             })
@@ -988,13 +1123,14 @@ def apply_review_response(beat: dict, response) -> None:
         *[item for item in beat["runner_ups"] if item["file_path"] != swap_to],
     ][:3]
     beat["in_sec"] = 0
-    beat["out_sec"] = min(beat["duration_sec"], beat["chosen"]["duration_sec"])
+    beat["out_sec"] = beat["chosen"]["duration_sec"]
     beat["source_frames"] = beat["chosen"]["source_frames"]
-    full_segments, remainder = divmod(beat["duration_frames"], beat["source_frames"])
-    beat["segments"] = [
-        *[{"in_frame": 0, "duration_frames": beat["source_frames"]} for _ in range(full_segments)],
-        *([{"in_frame": 0, "duration_frames": remainder}] if remainder else []),
-    ]
+    beat["chosen_clips"] = [beat["chosen"]]
+    beat["segments"] = [{
+        "file_path": beat["chosen"]["file_path"],
+        "duration_frames": beat["source_frames"],
+        "duration_sec": beat["chosen"]["duration_sec"],
+    }]
 
 
 def run_review(beats: list[dict], provider: Optional[Callable], model: Optional[str]) -> dict:
@@ -1038,7 +1174,11 @@ def build_fcpxml(beats: list[dict], sections: list[Section], total_frames: int, 
         "height": "1080",
     })
     asset_ids = {}
-    media_specs = [(beat["chosen"]["file_path"], False) for beat in beats if beat.get("chosen")]
+    media_specs = [
+        (clip["file_path"], False)
+        for beat in beats for clip in (beat.get("chosen_clips") or
+                                      ([beat["chosen"]] if beat.get("chosen") else []))
+    ]
     if include_audio:
         media_specs.extend((str(section.audio_path), True) for section in sections)
     for index, (path, is_audio) in enumerate(dict.fromkeys(media_specs), 1):
@@ -1051,8 +1191,10 @@ def build_fcpxml(beats: list[dict], sections: list[Section], total_frames: int, 
             "duration": _time(
                 math.floor(
                     (next(
-                        (beat["chosen"]["duration_sec"] for beat in beats
-                         if beat.get("chosen") and beat["chosen"]["file_path"] == path),
+                        (clip["duration_sec"] for beat in beats
+                         for clip in (beat.get("chosen_clips") or
+                                      ([beat["chosen"]] if beat.get("chosen") else []))
+                         if clip["file_path"] == path),
                         next((section.audio_duration_sec for section in sections if str(section.audio_path) == path), 1),
                     ) * fps) + 1e-9
                 ),
@@ -1087,29 +1229,52 @@ def build_fcpxml(beats: list[dict], sections: list[Section], total_frames: int, 
         "offset": "0s",
         "duration": _time(total_frames, fps),
     })
+    seen_groups = set()
     for beat in beats:
         if not beat.get("chosen"):
+            group = beat.get("placeholder_group")
+            if group and group in seen_groups:
+                continue  # merged into the chart group's single gap
+            if group:
+                seen_groups.add(group)
+                duration = sum(
+                    other["duration_frames"] for other in beats
+                    if other.get("placeholder_group") == group
+                )
+            else:
+                duration = beat["duration_frames"]
             ET.SubElement(timeline, "gap", {
                 "name": f"PLACEHOLDER ({beat.get('placeholder') or 'manual'}): {beat['script_text']}",
                 "lane": "1",
                 "offset": _time(beat["start_frame"], fps),
-                "duration": _time(beat["duration_frames"], fps),
+                "duration": _time(duration, fps),
             })
             continue
         offset = beat["start_frame"]
-        remaining = beat["duration_frames"]
-        while remaining:
-            segment_frames = min(beat["source_frames"], remaining)
+        segments = beat.get("segments") or [{
+            "file_path": beat["chosen"]["file_path"],
+            "duration_frames": beat["duration_frames"],
+        }]
+        for segment in segments:
             ET.SubElement(timeline, "asset-clip", {
-                "name": Path(beat["chosen"]["file_path"]).name,
-                "ref": asset_ids[(beat["chosen"]["file_path"], False)],
+                "name": Path(segment["file_path"]).name,
+                "ref": asset_ids[(segment["file_path"], False)],
                 "lane": "1",
                 "offset": _time(offset, fps),
                 "start": "0s",
-                "duration": _time(segment_frames, fps),
+                "duration": _time(segment["duration_frames"], fps),
             })
-            offset += segment_frames
-            remaining -= segment_frames
+            offset += segment["duration_frames"]
+        gap_frames = beat["duration_frames"] - sum(
+            segment["duration_frames"] for segment in segments
+        )
+        if gap_frames > 0:
+            ET.SubElement(timeline, "gap", {
+                "name": f"GAP: {beat['script_text']}",
+                "lane": "1",
+                "offset": _time(offset, fps),
+                "duration": _time(gap_frames, fps),
+            })
     if include_audio:
         for section in sections:
             ET.SubElement(timeline, "asset-clip", {
@@ -1147,9 +1312,15 @@ def write_shot_list(beats: list[dict], review: dict, fps: int) -> str:
             f"**Script:** {beat['script_text']}",
         ])
         if beat.get("chosen"):
+            chosen_clips = beat.get("chosen_clips") or [beat["chosen"]]
             lines.append(
-                f"**Chosen clip:** `{beat['chosen']['file_path']}` "
-                f"({beat['duration_sec']:.3f}s; source in/out {beat['in_sec']:.3f}–{beat['out_sec']:.3f}s)"
+                "**Chosen clips (untrimmed):** "
+                + ", ".join(
+                    f"`{clip['file_path']}` ({clip['duration_sec']:.3f}s)"
+                    for clip in chosen_clips
+                )
+                + (f"; gap {beat['gap_sec']:.3f}s" if beat.get("gap_sec") else "")
+                + (f"; overrun {beat['overrun_sec']:.3f}s" if beat.get("overrun_sec") else "")
             )
         else:
             lines.append(
@@ -1474,28 +1645,28 @@ def _intent_adjustment(beat_text: str, candidate: dict) -> tuple[float, list[str
 
 
 def _target_duration_sec(beat_text: str) -> float:
-    return max(1.0, len(TOKEN.findall(beat_text)) / 2.5)
+    # 162 wpm: mean narration pace across Don's three finished timelines
+    # (153-168 wpm), replacing the old 150 wpm assumption.
+    return max(1.0, len(TOKEN.findall(beat_text)) * 60.0 / NARRATION_WPM)
 
 
 # Style scoring weights (clip_style vocabulary), in line with existing
 # magnitudes: player match +14, stroke/tournament +9, hook cinematic +4,
 # mismatches -15..-35. Style never overrides wrong-player penalties.
-STYLE_TROPHY_BONUS = 6          # winning-moment / trophy-lift on a trophy beat
+STYLE_TROPHY_BONUS = 10          # winning-moment / trophy-lift on a trophy beat
 STYLE_TROPHY_REPEAT_PENALTY = 6  # same moment type as previous trophy clip
-STYLE_MOMENT_OFF_BEAT_PENALTY = 6  # moment footage spent on a non-trophy beat
 STYLE_CLOSEUP_BONUS = 4         # close-up/reaction on hook or pressure beats
-STYLE_TONE_BONUS = 4            # archetype tone match (capped)
+STYLE_TONE_BONUS = 6            # archetype tone match (capped)
 STYLE_TONE_OPPOSITE_PENALTY = 3
 STYLE_ACTION_BONUS = 5          # shot-topic action match (serve, return, ...)
 STYLE_SPECIFIC_ACTION_PENALTY = 4  # beat names serve-plus-one/double-fault, clip lacks it
-# Reuse: fresh beats perfect repeat (Don's preference). Window widened from
-# 4 to 8 selections; penalty decays 14,12,...,2 by distance (adjacent repeat
-# is already hard-blocked), older uses cost 4 each capped at 12.
-REUSE_WINDOW = 8
-REUSE_BASE_PENALTY = 16
-REUSE_OLD_PER_USE = 4
-REUSE_OLD_CAP = 12
-REUSE_RECENT_CAP = 12  # never outweighs player identity (+14) on its own
+# Reuse: a catalog clip is a pre-cut segment, so clip identity is moment
+# identity. Finished edits reuse sources constantly but never the same
+# moment, so only exact-clip reuse is penalized (flat per previous use,
+# capped below player identity); there is no source cooldown window.
+# Adjacent exact repeats are hard-blocked separately.
+REUSE_PER_USE_PENALTY = 10
+REUSE_CAP = 12  # never outweighs player identity (+14) on its own
 
 
 def _history_clip_id(item: dict):
@@ -1515,7 +1686,6 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
         or candidate["clip_id"] != _history_clip_id(previous)
     ]
     ranked = []
-    recent = history[-REUSE_WINDOW:]
     trophy_beat = clip_style.is_trophy_beat(beat_text)
     pressure_beat = is_hook or clip_style.is_pressure_beat(beat_text)
     desired_tones = clip_style.beat_tones(beat_text) | clip_style.beat_tones(section_text or "")
@@ -1583,14 +1753,9 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
         score += intent_delta
         penalties.extend(intent_notes)
         moment_types = set(candidate.get("moment_types") or ())
-        if moment_types and not trophy_beat:
-            # Winning-moment/trophy-lift footage is scarce; reserve it for
-            # trophy beats instead of spending it as generic subject B-roll.
-            score -= STYLE_MOMENT_OFF_BEAT_PENALTY
-            penalties.append(
-                "trophy moment footage on a non-trophy beat: "
-                f"-{STYLE_MOMENT_OFF_BEAT_PENALTY}"
-            )
+        # No moment reservation: title-centric edits saturate trophy/ceremony
+        # B-roll in every section, so moment footage is not penalized off
+        # trophy beats; trophy beats still bonus + alternate moment types.
         if trophy_beat and moment_types:
             score += STYLE_TROPHY_BONUS
             # Alternate winning moment / trophy lift across trophy beats:
@@ -1640,26 +1805,13 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
             penalties.append(
                 f"same-player streak (3rd consecutive clip, player not named): -{clip_intent.SAME_PLAYER_STREAK_PENALTY}"
             )
-        repeat_ages = [
-            distance for distance, item in enumerate(reversed(recent), 1)
-            if _history_clip_id(item) == candidate["clip_id"]
-        ]
-        if repeat_ages:
-            penalty = min(REUSE_RECENT_CAP, sum(
-                max(2, REUSE_BASE_PENALTY - 2 * distance) for distance in repeat_ages
-            ))
-            score -= penalty
-            penalties.append(
-                f"recent repeat with recency decay ({len(repeat_ages)} in last {len(recent)} selections): -{penalty}"
-            )
-        old_uses = sum(
-            _history_clip_id(item) == candidate["clip_id"]
-            for item in history[:-REUSE_WINDOW]
+        previous_uses = sum(
+            _history_clip_id(item) == candidate["clip_id"] for item in history
         )
-        if old_uses:
-            penalty = min(REUSE_OLD_CAP, old_uses * REUSE_OLD_PER_USE)
+        if previous_uses:
+            penalty = min(REUSE_CAP, previous_uses * REUSE_PER_USE_PENALTY)
             score -= penalty
-            penalties.append(f"earlier clip reuse ({old_uses} previous): -{penalty}")
+            penalties.append(f"exact clip reuse ({previous_uses} previous): -{penalty}")
         if candidate["surface"] and len(last_two_surfaces) == 2 and len(set(last_two_surfaces)) == 1:
             alternatives = any(
                 item["surface"] and item["surface"] != candidate["surface"]
@@ -1695,10 +1847,113 @@ def _rank_resolve_candidates(beat_text: str, candidates: list[dict], history: li
     return ranked
 
 
+def _pacing_penalty(duration: float, role: str) -> float:
+    low, high = PACING_RANGES.get(role, PACING_RANGES["analysis"])
+    if duration < low:
+        return (low - duration) * 3.0
+    if duration > high:
+        return (duration - high) * 3.0
+    return 0.0
+
+
+def choose_combination(ranked: list[dict], available_sec: float, role: str = "analysis",
+                       subject: Optional[str] = None, beat_text: str = "",
+                       previous_clip_id=None) -> Optional[dict]:
+    """Best 1-3 clip combination for a beat; clips are never trimmed.
+
+    Evaluates combinations from the bounded top-candidate shortlist.
+    Duration fit is scored hard (a single long clip must not swallow a beat
+    that should cut), pacing is a soft per-shot preference, relevance is the
+    mean candidate score so adding clips is not free, and same-subject
+    coherence is bonused. Combinations overrunning the available narration
+    time by more than MAX_OVERRUN_SEC are rejected when any valid
+    combination exists.
+    """
+    # Unknown durations use the catalog median (~3s) as an effective length
+    # for fit purposes; the clip still plays in full in the timeline.
+    shortlist = list(ranked[:COMBINATION_SHORTLIST])
+    if not shortlist:
+        return None
+    named = set(_known_entities_ordered(beat_text))
+    best = None
+    best_valid = None
+    for size in range(1, MAX_CLIPS_PER_BEAT + 1):
+        for combo in itertools.combinations(shortlist, size):
+            ids = [item["candidate"]["clip_id"] for item in combo]
+            if len(set(ids)) != size:
+                continue
+            if previous_clip_id is not None and ids[0] == previous_clip_id:
+                continue
+            durations = [
+                float(item["candidate"].get("duration_sec") or 3.0) for item in combo
+            ]
+            total = sum(durations)
+            overrun = max(0.0, total - available_sec)
+            gap = max(0.0, available_sec - total)
+            relevance = sum(item["score"] for item in combo) / size
+            score = relevance
+            score -= 10.0 * abs(total - available_sec)
+            score -= sum(_pacing_penalty(duration, role) for duration in durations)
+            if subject:
+                on_subject = sum(
+                    1 for item in combo if subject in item["candidate"].get("players", ())
+                )
+                score += 2.0 * on_subject / size
+            if len(named) >= 2:
+                covered = set()
+                for item in combo:
+                    covered |= named & set(item["candidate"].get("players", ()))
+                score += 2.0 * len(covered)
+            result = {
+                "items": list(combo), "total_duration_sec": total,
+                "gap_sec": gap, "overrun_sec": overrun, "score": score,
+            }
+            if best is None or score > best["score"]:
+                best = result
+            if overrun <= MAX_OVERRUN_SEC and (
+                best_valid is None or score > best_valid["score"]
+            ):
+                best_valid = result
+    return best_valid or best
+
+
+def _clip_entry(candidate: dict) -> dict:
+    return {
+        "clip_id": candidate["clip_id"],
+        "resolved_path": candidate["resolved_path"],
+        "duration_sec": candidate.get("duration_sec"),
+        "player": candidate.get("player"),
+        "stroke": candidate.get("stroke"),
+        "tournament": candidate.get("tournament"),
+        "surface": candidate.get("surface"),
+        "description": candidate.get("description"),
+    }
+
+
 def _row_from_choice(index: int, text: str, choice: dict, subject: Optional[str] = None,
                      visual_intent: Optional[str] = None,
-                     section_text: Optional[str] = None) -> dict:
-    candidate = choice["candidate"]
+                     section_text: Optional[str] = None, role: str = "analysis",
+                     available_sec: Optional[float] = None) -> dict:
+    """Plan row for a beat; `choice` is a ranked item or a combination.
+
+    clip_id/resolved_path mirror the first clip for backward compatibility;
+    `clips` records every clip in order with its full (untrimmed) duration.
+    """
+    items = choice["items"] if "items" in choice else [choice]
+    candidate = items[0]["candidate"]
+    clips = [_clip_entry(item["candidate"]) for item in items]
+    total = sum(float(clip["duration_sec"] or 0) for clip in clips)
+    target = _target_duration_sec(text)
+    available = available_sec if available_sec is not None else target
+    gap = max(0.0, available - total)
+    overrun = max(0.0, total - available)
+    penalties = [penalty for item in items for penalty in item["penalties"]]
+    if gap > GAP_WARN_SEC:
+        penalties.append(
+            f"gap of {gap:.2f}s after clips end (>{GAP_WARN_SEC}s): "
+            "possible missing footage"
+        )
+    score = choice["score"] if "items" in choice else items[0]["score"]
     return {
         "beat_index": index,
         "beat_text": text.strip(),
@@ -1708,37 +1963,114 @@ def _row_from_choice(index: int, text: str, choice: dict, subject: Optional[str]
         "stroke": candidate["stroke"],
         "tournament": candidate["tournament"],
         "surface": candidate["surface"],
-        "duration_sec": candidate["duration_sec"],
-        "target_duration_sec": _target_duration_sec(text),
-        "match_score": round(choice["score"], 3),
+        "duration_sec": round(total, 3),
+        "target_duration_sec": target,
+        "match_score": round(score, 3),
         "penalties_applied": [
-            *choice["penalties"],
-            *(["no good match — needs a clip or a script tweak"] if choice["score"] < 6 else []),
+            *penalties,
+            *(["no good match — needs a clip or a script tweak"] if score < 6 else []),
         ],
-        "exists_on_disk": Path(candidate["resolved_path"]).is_file(),
+        "exists_on_disk": all(Path(clip["resolved_path"]).is_file() for clip in clips),
         "description": candidate.get("description"),
         "placeholder": None,
         "placeholder_reason": None,
         "intended_subject": subject,
         "visual_intent": visual_intent or visual_intent_for(text, section_text=section_text),
+        "clips": clips,
+        "section_role": role,
+        "available_duration_sec": round(available, 3),
+        "planned_start_sec": 0.0,
+        "planned_duration_sec": round(total + gap, 3),
+        "gap_sec": round(gap, 3),
+        "overrun_sec": round(overrun, 3),
+        "placeholder_group": None,
     }
+
+
+def apply_planned_timing(rows: list[dict]) -> None:
+    """Assign planned start/duration/gap/overrun across rows in order.
+
+    Narration time accumulates by target duration; planned time by clips
+    plus any short gap (gap resyncs to narration) or overrun (carried into
+    the next beat's available time, so cumulative drift stays <= ~1s).
+    Consecutive chart placeholders sharing a placeholder_group occupy one
+    merged gap: only the first row carries the group duration.
+    """
+    narration = 0.0
+    planned = 0.0
+    seen_groups = set()
+    for row in rows:
+        target = row.get("target_duration_sec") or _target_duration_sec(row["beat_text"])
+        drift = planned - narration
+        available = max(0.5, target - drift)
+        row["available_duration_sec"] = round(available, 3)
+        row["planned_start_sec"] = round(planned, 3)
+        group = row.get("placeholder_group")
+        if row.get("placeholder") and not row.get("clip_id"):
+            if group is not None and group in seen_groups:
+                row["planned_duration_sec"] = 0.0
+                row["gap_sec"] = 0.0
+                row["overrun_sec"] = 0.0
+                narration += target
+                continue
+            if group is not None:
+                seen_groups.add(group)
+                span = sum(
+                    (other.get("target_duration_sec") or _target_duration_sec(other["beat_text"]))
+                    for other in rows if other.get("placeholder_group") == group
+                )
+                duration = max(0.5, span - drift)
+                row["planned_duration_sec"] = round(duration, 3)
+                row["gap_sec"] = round(duration, 3)
+                row["overrun_sec"] = 0.0
+                planned += duration
+                narration += target
+                continue
+            duration = available
+            row["planned_duration_sec"] = round(duration, 3)
+            row["gap_sec"] = round(duration, 3)
+            row["overrun_sec"] = 0.0
+            planned += duration
+            narration += target
+            continue
+        clips = row.get("clips") or []
+        total = sum(float(clip.get("duration_sec") or 0) for clip in clips)
+        if not clips:
+            total = float(row.get("duration_sec") or 0)
+        gap = max(0.0, available - total)
+        overrun = max(0.0, total - available)
+        row["gap_sec"] = round(gap, 3)
+        row["overrun_sec"] = round(overrun, 3)
+        row["planned_duration_sec"] = round(total + gap, 3)
+        planned += total + gap
+        narration += target
+
+
+def _section_beats(script_text: str) -> list[tuple[object, list[str]]]:
+    """Sections with their beats; hook fragments keep their own quick cut."""
+    sections = parse_script(script_text)
+    return [
+        (section, [beat.strip() for beat in split_beats(section.text, group=index != 0)
+                   if beat.strip()])
+        for index, section in enumerate(sections)
+    ]
 
 
 def build_section_map(script_text: str) -> list[dict]:
     """Section ranges using the same beat indexes as build_resolve_plan rows."""
     result = []
     index = 0
-    for section in parse_script(script_text):
-        count = len([beat for beat in split_beats(section.text) if beat.strip()])
-        if not count:
+    grouped = _section_beats(script_text)
+    for position, (section, beats) in enumerate(grouped):
+        if not beats:
             continue
         result.append({
             "section_id": section.section_id,
             "section_name": section.name,
             "first_beat_index": index + 1,
-            "last_beat_index": index + count,
+            "last_beat_index": index + len(beats),
         })
-        index += count
+        index += len(beats)
     return result
 
 
@@ -1753,7 +2085,7 @@ def score_clip_for_beat(beat_text: str, clip_id: str, candidates: list[dict], hi
 def _empty_plan_row(index: int, text: str, reason: str, placeholder: Optional[str] = None,
                     subject: Optional[str] = None,
                     visual_intent: Optional[str] = None,
-                    section_text: Optional[str] = None) -> dict:
+                    section_text: Optional[str] = None, role: str = "analysis") -> dict:
     return {
         "beat_index": index,
         "beat_text": text,
@@ -1775,19 +2107,31 @@ def _empty_plan_row(index: int, text: str, reason: str, placeholder: Optional[st
         "visual_intent": visual_intent or visual_intent_for(
             text, placeholder, section_text,
         ),
+        "clips": [],
+        "section_role": role,
+        "available_duration_sec": _target_duration_sec(text),
+        "planned_start_sec": 0.0,
+        "planned_duration_sec": _target_duration_sec(text),
+        "gap_sec": _target_duration_sec(text),
+        "overrun_sec": 0.0,
+        "placeholder_group": None,
     }
 
 
 def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[dict],
                        script_path: Path, media_root: Path, candidate_mode: str) -> dict:
-    sections = parse_script(script_text)
-    section_beats = [
-        [beat.strip() for beat in split_beats(section.text) if beat.strip()]
-        for section in sections
-    ]
+    grouped = _section_beats(script_text)
+    section_beats = [beats for _, beats in grouped]
     beats = [beat for group in section_beats for beat in group]
     beat_sections = [
-        section.name for section, group in zip(sections, section_beats) for _ in group
+        section.name for section, group in grouped for _ in group
+    ]
+    beat_roles = [
+        section_role(position, len(grouped))
+        for position, group in enumerate(section_beats) for _ in group
+    ]
+    beat_section_index = [
+        position for position, group in enumerate(section_beats) for _ in group
     ]
     if not beats:
         raise ValueError("The script contains no non-empty beats.")
@@ -1804,6 +2148,28 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         detect_placeholder(text, catalog_players, catalog_slams, is_first_beat=index == 1)
         for index, text in enumerate(beats, 1)
     ]
+    # Graphic unit is the section span, not the beat: consecutive chart
+    # beats in one section merge into one placeholder gap (one infographic
+    # covers a whole argument lens in finished edits).
+    placeholder_groups: list[Optional[str]] = [None] * len(beats)
+    group_number = 0
+    index = 0
+    while index < len(beats):
+        if placeholders[index] and placeholders[index][0] == "chart":
+            end = index
+            while (
+                end + 1 < len(beats)
+                and placeholders[end + 1] and placeholders[end + 1][0] == "chart"
+                and beat_section_index[end + 1] == beat_section_index[index]
+            ):
+                end += 1
+            if end > index:
+                group_number += 1
+                for member in range(index, end + 1):
+                    placeholder_groups[member] = f"chart-group-{group_number}"
+            index = end + 1
+        else:
+            index += 1
     scarce = []
     for text, placeholder in zip(beats, placeholders):
         if placeholder:
@@ -1819,20 +2185,33 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
         scarce.append(matching[0] if len(matching) == 1 else None)
     rows = []
     history = []
+    narration = 0.0
+    planned = 0.0
     for index, text in enumerate(beats, 1):
         subject = subjects[index - 1]
+        role = beat_roles[index - 1]
         placeholder = placeholders[index - 1]
+        target = _target_duration_sec(text)
+        available = max(0.5, target - (planned - narration))
         if placeholder:
-            rows.append(_empty_plan_row(
+            row = _empty_plan_row(
                 index, text, placeholder[1], placeholder=placeholder[0], subject=subject,
-                section_text=beat_sections[index - 1],
-            ))
+                section_text=beat_sections[index - 1], role=role,
+            )
+            row["placeholder_group"] = placeholder_groups[index - 1]
+            rows.append(row)
+            narration += target
+            planned += available
             continue
         ranked = _rank_resolve_candidates(
             text, candidates, history, is_hook=index == 1, subject=subject,
             section_text=beat_sections[index - 1],
         ) if candidates else []
-        if not ranked:
+        combination = choose_combination(
+            ranked, available, role=role, subject=subject, beat_text=text,
+            previous_clip_id=_history_clip_id(history[-1]) if history else None,
+        ) if ranked else None
+        if combination is None:
             reason = (
                 "no usable catalog media candidates"
                 if not candidates
@@ -1840,58 +2219,59 @@ def build_resolve_plan(script_text: str, candidates: list[dict], missing: list[d
             )
             rows.append(_empty_plan_row(
                 index, text, reason, subject=subject,
-                section_text=beat_sections[index - 1],
+                section_text=beat_sections[index - 1], role=role,
             ))
+            narration += target
+            planned += available
             continue
-        choice = ranked[0]
         reserved = set(scarce[index:]) - {None}
-        if choice["candidate"]["clip_id"] in reserved:
-            alternative = next((
-                item for item in ranked[1:]
-                if item["candidate"]["clip_id"] not in reserved
-                and item["score"] >= max(6, choice["score"] - 8)
-            ), None)
-            if alternative:
-                choice = alternative
-        candidate = choice["candidate"]
+        chosen_ids = {item["candidate"]["clip_id"] for item in combination["items"]}
+        if chosen_ids & reserved:
+            filtered = [item for item in ranked if item["candidate"]["clip_id"] not in reserved]
+            alternative = choose_combination(
+                filtered, available, role=role, subject=subject, beat_text=text,
+                previous_clip_id=_history_clip_id(history[-1]) if history else None,
+            )
+            if alternative and alternative["score"] >= combination["score"] - 8:
+                combination = alternative
         row = _row_from_choice(
-            index, text, choice, subject=subject,
-            section_text=beat_sections[index - 1],
+            index, text, combination, subject=subject,
+            section_text=beat_sections[index - 1], role=role, available_sec=available,
         )
         rows.append(row)
-        history.append(candidate)
+        history.extend(item["candidate"] for item in combination["items"])
+        narration += target
+        planned += row["planned_duration_sec"]
+    apply_planned_timing(rows)
+    warnings = [
+        f"beat {row['beat_index']}: gap of {row['gap_sec']:.2f}s after clips end "
+        f"(>{GAP_WARN_SEC}s) — possible missing footage"
+        for row in rows
+        if not row.get("placeholder") and row.get("gap_sec", 0) > GAP_WARN_SEC
+    ]
     return {
-        "version": 1,
+        "version": 2,
         "source_script": str(script_path.expanduser()),
         "media_root": str(media_root.expanduser().resolve()),
         "selection_mode": candidate_mode,
         "beats": rows,
         "missing_candidates": missing,
         "qa_corrections": [],
+        "warnings": warnings,
     }
 
 
 def _validate_plan_row(row, index: int) -> dict:
-    legacy_shapes = (
-        set(PRE_DURATION_PLAN_FIELDS), set(PRE_DESCRIPTION_PLAN_FIELDS),
-        set(LEGACY_RESOLVE_PLAN_FIELDS),
-    )
-    # Current rows carry every field; older rows may omit description,
-    # target_duration_sec, the placeholder/subject fields, and/or
-    # visual_intent (added later; legacy rows load with it absent and
-    # consumers treat missing as None rather than reclassifying, so a
-    # saved plan round-trips exactly as written).
-    if not isinstance(row, dict) or not (
-        set(row) == set(RESOLVE_PLAN_FIELDS)
-        or set(row) | {"visual_intent"} == set(RESOLVE_PLAN_FIELDS)
-        or any(
-            set(row) == shape
-            or set(row) == shape | set(NEW_PLAN_FIELDS)
-            or set(row) == (shape | set(NEW_PLAN_FIELDS)) - {"visual_intent"}
-            for shape in legacy_shapes
-        )
-        or set(row) == set(RESOLVE_PLAN_FIELDS) - set(NEW_PLAN_FIELDS)
-    ):
+    # Current rows carry every field; older one-clip rows may omit any of
+    # the later additions (description, target_duration_sec, placeholder/
+    # subject/visual_intent, and the multi-clip fields). Accept any row
+    # with the core fields and no unknown fields.
+    core_fields = {
+        "beat_index", "beat_text", "clip_id", "resolved_path", "player",
+        "stroke", "tournament", "surface", "duration_sec", "match_score",
+        "penalties_applied", "exists_on_disk",
+    }
+    if not isinstance(row, dict) or not core_fields <= set(row) <= set(RESOLVE_PLAN_FIELDS):
         raise ValueError(
             f"Plan row {index} must be an object with exactly these fields: "
             + ", ".join(RESOLVE_PLAN_FIELDS)
@@ -1941,6 +2321,29 @@ def _validate_plan_row(row, index: int) -> dict:
         raise ValueError(f"Plan row {index} has an invalid exists_on_disk.")
     if row.get("description") is not None and not isinstance(row["description"], str):
         raise ValueError(f"Plan row {index} has an invalid description.")
+    clips = row.get("clips")
+    if clips is not None:
+        if not isinstance(clips, list) or len(clips) > MAX_CLIPS_PER_BEAT:
+            raise ValueError(f"Plan row {index} has an invalid clips list.")
+        for clip in clips:
+            if not isinstance(clip, dict) or not isinstance(clip.get("clip_id"), str) \
+                    or not isinstance(clip.get("resolved_path"), str):
+                raise ValueError(f"Plan row {index} has an invalid clip entry.")
+            if clip.get("duration_sec") is not None \
+                    and _valid_duration(clip["duration_sec"]) is None:
+                raise ValueError(f"Plan row {index} has an invalid clip duration_sec.")
+    if row.get("section_role") is not None and row["section_role"] not in PACING_RANGES:
+        raise ValueError(f"Plan row {index} has an invalid section_role.")
+    for field in ("available_duration_sec", "planned_start_sec",
+                  "planned_duration_sec", "gap_sec", "overrun_sec"):
+        value = row.get(field)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, (int, float))
+                                  or not math.isfinite(value) or value < 0):
+            raise ValueError(f"Plan row {index} has an invalid {field}.")
+    if row.get("placeholder_group") is not None \
+            and not isinstance(row["placeholder_group"], str):
+        raise ValueError(f"Plan row {index} has an invalid placeholder_group.")
     return row
 
 
@@ -1954,35 +2357,66 @@ def load_approved_plan(plan_path: Path, media_root: Path) -> tuple[list[dict], l
     rows = plan.get("beats") if isinstance(plan, dict) else None
     if not isinstance(rows, list) or not rows:
         raise ValueError(f"{plan_path} must contain a non-empty 'beats' list.")
+    validated = [_validate_plan_row(raw_row, index) for index, raw_row in enumerate(rows, 1)]
+    # Merged chart groups: the first row carries the whole span duration.
+    group_spans: dict[str, float] = {}
+    for row in validated:
+        group = row.get("placeholder_group")
+        if group:
+            group_spans[group] = group_spans.get(group, 0.0) + (
+                row.get("planned_duration_sec")
+                or row.get("target_duration_sec")
+                or _target_duration_sec(row["beat_text"])
+            )
     usable = []
     warnings = []
-    for index, raw_row in enumerate(rows, 1):
-        row = _validate_plan_row(raw_row, index)
+    seen_groups = set()
+    for index, row in enumerate(validated, 1):
         if row.get("placeholder") and row["clip_id"] is None:
+            group = row.get("placeholder_group")
+            if group and group in seen_groups:
+                continue  # merged into the group's single gap
+            if group:
+                seen_groups.add(group)
             usable.append({
                 "clip_id": None, "file_path": None,
                 "duration_sec": row["duration_sec"],
-                "target_duration_sec": row.get("target_duration_sec"),
+                "target_duration_sec": (
+                    group_spans[group] if group
+                    else row.get("planned_duration_sec") or row.get("target_duration_sec")
+                ),
                 "placeholder": row["placeholder"],
                 "placeholder_reason": row.get("placeholder_reason"),
                 "beat_index": row["beat_index"], "beat_text": row["beat_text"],
                 "visual_intent": row.get("visual_intent"),
             })
             continue
-        try:
-            path = _resolve_media_under_root(row["resolved_path"], media_root)
-        except (OSError, ValueError) as error:
-            warnings.append(f"skipping plan row {index} ({row['clip_id']}): {error}")
-            continue
-        if not path.is_file():
-            warnings.append(f"skipping plan row {index} ({row['clip_id']}): media file is missing: {path}")
-            continue
-        usable.append({
-            "clip_id": row["clip_id"], "file_path": str(path),
+        entries = row.get("clips") or [{
+            "clip_id": row["clip_id"], "resolved_path": row["resolved_path"],
             "duration_sec": row["duration_sec"],
-            "target_duration_sec": row.get("target_duration_sec"),
-            "visual_intent": row.get("visual_intent"),
-        })
+        }]
+        beat_clips = []
+        for entry in entries:
+            try:
+                path = _resolve_media_under_root(entry["resolved_path"], media_root)
+            except (OSError, ValueError) as error:
+                warnings.append(f"skipping plan row {index} ({entry['clip_id']}): {error}")
+                continue
+            if not path.is_file():
+                warnings.append(
+                    f"skipping plan row {index} ({entry['clip_id']}): media file is missing: {path}"
+                )
+                continue
+            beat_clips.append({
+                "clip_id": entry["clip_id"], "file_path": str(path),
+                "duration_sec": entry.get("duration_sec"),
+                "visual_intent": row.get("visual_intent"),
+            })
+        usable.extend(beat_clips)
+        gap = row.get("gap_sec") or 0
+        if beat_clips and gap > 0:
+            usable.append({"gap_sec": gap, "beat_index": row["beat_index"],
+                           "beat_text": row["beat_text"]})
     if not usable:
         raise ValueError("The approved plan has no rows referencing existing media files or placeholders.")
     return usable, warnings
@@ -1995,21 +2429,49 @@ def write_resolve_lua(rows: list[dict], lua_path: Path) -> None:
     else:
         from generate_resolve_timeline import render_lua
     matches = []
+    seen_groups = set()
     for row in rows:
-        if row.get("placeholder") and not row.get("clip_id"):
+        if row.get("gap_sec") and not row.get("clip_id") and not row.get("placeholder"):
+            matches.append({"gap": {"duration_sec": row["gap_sec"],
+                                    "beat_text": row.get("beat_text")}})
+        elif row.get("placeholder") and not row.get("clip_id"):
+            group = row.get("placeholder_group")
+            if group and group in seen_groups:
+                continue  # one merged gap per chart group
+            if group:
+                seen_groups.add(group)
+                span = sum(
+                    (other.get("planned_duration_sec")
+                     or other.get("target_duration_sec")
+                     or _target_duration_sec(other["beat_text"]))
+                    for other in rows if other.get("placeholder_group") == group
+                )
+            else:
+                span = row.get("planned_duration_sec") or row.get("target_duration_sec")
             matches.append({"placeholder": {
                 "kind": row["placeholder"],
                 "reason": row.get("placeholder_reason"),
                 "beat_index": row.get("beat_index"),
                 "beat_text": row.get("beat_text"),
-                "target_duration_sec": row.get("target_duration_sec"),
+                "target_duration_sec": span,
             }})
+        elif row.get("clips"):
+            for clip in row["clips"]:
+                matches.append({"clip": {
+                    "clip_id": clip["clip_id"], "file_path": clip["resolved_path"],
+                    "duration_sec": clip.get("duration_sec"),
+                }, "beat_text": row.get("beat_text")})
+            if row.get("gap_sec"):
+                matches.append({"gap": {"duration_sec": row["gap_sec"],
+                                        "beat_text": row.get("beat_text")}})
         elif "resolved_path" in row:
             matches.append({"clip": {
                 "clip_id": row["clip_id"], "file_path": row["resolved_path"],
                 "duration_sec": row.get("duration_sec"),
-                "target_duration_sec": row.get("target_duration_sec"),
             }, "beat_text": row.get("beat_text")})
+            if row.get("gap_sec"):
+                matches.append({"gap": {"duration_sec": row["gap_sec"],
+                                        "beat_text": row.get("beat_text")}})
         else:
             matches.append({"clip": row})
     lua_path = lua_path.expanduser()

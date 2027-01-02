@@ -6,6 +6,18 @@ first beat of the first section are also favored by deterministic scoring.
 
 Long-form only.
 
+## Multi-clip beats, never trimmed
+
+Catalog clips are pre-cut segments with natural lengths. Each narrated beat uses an ordered
+combination of 1–3 clips whose total duration fits the narration estimate (162 wpm) with at
+most ~1 second of overrun; overrun is carried into the next beat, and coming up short leaves
+a short empty gap rather than stretching or trimming a clip. Clips are never trimmed.
+Shot-length pacing is a soft preference by section role: hook 1.5–2s, analysis 3–4s, final
+2–3s. Keep clips within a beat on the intended subject where possible; alternation between
+comparison subjects happens across beats in blocks, not by ping-ponging within a sentence.
+Reuse is exact-clip only: the same clip is a repeated moment and is penalized, adjacent
+exact repeats are never acceptable, but there is no source cooldown.
+
 ## Empty slots are editorial instructions
 
 Some rules below say to leave a beat's footage slot empty. The pipeline supports this as a
@@ -45,6 +57,9 @@ Lua and FCPXML outputs, never as substituted clips; fill one by editing its `cli
    footage as unavailable and leave the slot empty.
 3. **Charts and graphics.** Leave beats devoted to explaining a chart or graphic empty; the
    graphic is the visual, always full-screen — never an overlay, and never footage playing underneath it.
+   One infographic covers a whole argument section: consecutive chart beats merge into one
+   placeholder gap spanning the section, not per-beat gaps. Graphics follow the script's
+   cues; there is no target graphics share.
 4. **Aggregate stats and trends.** Prefer the named player doing the relevant action (e.g.
    serving for an ace-rate stat). Representative footage is acceptable for stats spanning
    many matches.
@@ -55,8 +70,9 @@ Lua and FCPXML outputs, never as substituted clips; fill one by editing its `cli
    player the narration is about.
 7. **Trophy and title beats.** Alternate winning moments and trophy lift/celebration shots
    across beats; do not use the same type every time.
-8. **List sentences.** When one sentence names several tournaments or opponents, hold one
-   clip across the whole list; do not cut per item.
+8. **List sentences.** When one sentence names several players, cut per item (era footage
+   in script order where it exists). Other lists (tournaments, stats) hold one clip across
+   the whole list; do not cut per item.
 9. **Historical benchmarks.** Use era footage if it exists in the catalog. If it does not,
    leave the slot empty for manual editing; never substitute a current clip of a different
    player or era.
@@ -71,11 +87,14 @@ Lua and FCPXML outputs, never as substituted clips; fill one by editing its `cli
 - Match the section's archetype and emotional register (e.g. relentless, systemic,
   safe/methodical, volatile/chaotic; prosecution vs defense), even when a tonally-off clip
   matches the named entities slightly better.
-- Prefer a fresh clip over reusing a clip from earlier in the video, even if the repeat is
-  the better match. Adjacent repeats are never acceptable.
+- Prefer a fresh clip over reusing the exact same clip from earlier in the video, even if
+  the repeat is the better match. Adjacent exact repeats are never acceptable. Trophy and
+  ceremony footage is normal B-roll in title-centric videos, not reserved only for trophy
+  beats; alternate winning moments and trophy lifts across trophy beats (rule 7).
 - Fragment sentences ("Aces are the headline." "Six.") are rhetorical beats, not clip beats;
-  they are grouped into the neighboring beat before matching. If one reaches you as its own
-  beat, do not spend a distinctive clip on it, and never repeat the adjacent beat's clip.
+  in body/graphic sections they are grouped into the neighboring beat before matching. Hook
+  fragments may take their own quick cut. If one reaches you as its own beat, do not spend a
+  distinctive clip on it, and never repeat the adjacent beat's clip.
 - Priority order: player identity first; tone outweighs small event/context advantages but
   never a wrong player or a named-match requirement. Stroke and
   surface matter only when the beat or the video's topic is about a shot (e.g. a serve video:

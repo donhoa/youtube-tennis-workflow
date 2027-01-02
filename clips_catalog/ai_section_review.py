@@ -85,6 +85,12 @@ def build_section_payload(script_text, section, sections, plan_rows, candidates,
             entry = {"beat_index": index, "beat_text": row["beat_text"]}
             if with_clip:
                 entry["current_clip_id"] = row["clip_id"]
+                entry["current_clip_ids"] = [
+                    clip["clip_id"] for clip in row.get("clips") or []
+                ] or ([row["clip_id"]] if row["clip_id"] else [])
+                entry["target_duration_sec"] = row.get("target_duration_sec")
+                entry["available_duration_sec"] = row.get("available_duration_sec")
+                entry["section_role"] = row.get("section_role")
                 entry["placeholder"] = row.get("placeholder")
                 entry["intended_subject"] = row.get("intended_subject")
                 entry["visual_intent"] = row.get("visual_intent")
@@ -96,22 +102,28 @@ def build_section_payload(script_text, section, sections, plan_rows, candidates,
     payload = {
         "instructions": (
             "Rebuild ONLY the target section. Use the full script for story and pacing context. "
-            "Choose a clip_id from each beat's `candidate_clip_ids` in `catalog`. Do not invent clips, "
-            "do not repeat a clip in adjacent beats (including the last clip of the previous section "
-            "and the first clip of the next section), and do not change beat text. Treat `rules` as "
+            "For each beat choose an ordered list of 1-3 clip_ids from that beat's "
+            "`candidate_clip_ids` in `catalog` (a single `clip_id` is also accepted). Clips are "
+            "pre-cut segments and are never trimmed: the sum of their `duration_sec` values must "
+            "fit the beat's `available_duration_sec` with at most 1 second of overrun (overrun is "
+            "carried into the next beat); coming up short leaves a short empty gap, which is "
+            "acceptable. Prefer shot lengths by `section_role`: hook 1.5-2s, analysis 3-4s, "
+            "final 2-3s (soft preference). Do not invent clips, do not repeat a clip within a "
+            "beat or in adjacent beats (including the last clip of the previous section and the "
+            "first clip of the next section), and do not change beat text. Treat `rules` as "
             "preferences, not hard constraints. Empty-slot exception: for a beat the rules say to "
             "leave empty (chart/graphic, injury/absence, historical era with no footage, blind-test "
             "hook, named match with no footage from that match), return "
             '{"beat_index": int, "placeholder": "chart"|"injury"|"historical"|"blind_hook"|'
             '"named_match"|"manual", "rationale": str} instead of a clip_id. Confirm a beat that '
-            "already has a `placeholder` unless a shortlisted clip genuinely satisfies the rule. "
+            "already has a `placeholder`: intentional empty slots are preserved. "
             "Each beat also carries a deterministic `visual_intent` label (evidence, illustration, "
             "technical, comparison, graphic, or emotional) describing what the visual is for; it is "
             "explanatory only and must not change which clip you choose. If it is wrong, you may "
             "return a corrected \"visual_intent\" for that beat; corrections are recorded for "
             "debugging and never affect acceptance. "
             "Reply with JSON: "
-            '{"section_id": str, "beats": [{"beat_index": int, "clip_id": str, "rationale": str}], '
+            '{"section_id": str, "beats": [{"beat_index": int, "clip_ids": [str], "rationale": str}], '
             '"rules_report": [{"rule": str, "applied": bool, "reason": str}]}.'
         ),
         "script": script_text,
@@ -206,6 +218,16 @@ def call_with_retries(hook: Callable, payload: dict, model: Optional[str], sleep
 
 def validate_proposal(proposal, section, rows, candidates, media_root, prev_choice, next_baseline,
                       shortlists=None) -> dict:
+    """Validate a Gemini section proposal under multi-clip rules.
+
+    Each beat proposes 1-3 ordered clip_ids (legacy single clip_id accepted)
+    from its shortlist, or a placeholder. Intentional placeholder slots are
+    preserved. Total clip duration must fit the beat's available narration
+    time with at most MAX_OVERRUN_SEC overrun. No clip repeats within a
+    beat or across adjacent beats/boundaries.
+    """
+    mt = _matcher()
+
     def fail(reason):
         return {"ok": False, "reason": reason, "choices": {}}
 
@@ -215,18 +237,14 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
         return fail("wrong_section")
     expected = {row["beat_index"]: row for row in rows}
     by_id = {candidate["clip_id"]: candidate for candidate in candidates}
-    choices: dict[int, Optional[str]] = {}
+    choices: dict[int, Optional[list]] = {}
     placeholders: dict[int, str] = {}
     rationales: dict[int, str] = {}
     visual_intents: dict[int, str] = {}
     ignored_visual_intents: list[dict] = []
     for entry in proposal["beats"]:
-        if (
-            not isinstance(entry, dict)
-            or isinstance(entry.get("beat_index"), bool)
-            or not isinstance(entry.get("beat_index"), int)
-            or not (isinstance(entry.get("clip_id"), str) or entry.get("placeholder") is not None)
-        ):
+        if not isinstance(entry, dict) or isinstance(entry.get("beat_index"), bool) \
+                or not isinstance(entry.get("beat_index"), int):
             return fail("malformed")
         index = entry["beat_index"]
         if index in choices:
@@ -238,46 +256,76 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
         rationale = entry.get("rationale")
         if isinstance(rationale, str) and rationale.strip():
             rationales[index] = rationale.strip()
-        # Optional visual-intent correction: explanatory only. A valid value
-        # is recorded; an invalid one is noted and ignored. Neither ever
-        # rejects the proposal or affects clip acceptance.
         if "visual_intent" in entry and entry["visual_intent"] is not None:
-            if entry["visual_intent"] in _matcher().VISUAL_INTENTS:
+            if entry["visual_intent"] in mt.VISUAL_INTENTS:
                 visual_intents[index] = entry["visual_intent"]
             else:
                 ignored_visual_intents.append(
                     {"beat_index": index, "visual_intent": entry["visual_intent"]}
                 )
         if entry.get("placeholder") is not None:
-            if entry["placeholder"] not in _matcher().PLACEHOLDER_KINDS:
+            if entry["placeholder"] not in mt.PLACEHOLDER_KINDS:
                 return fail("bad_placeholder")
             placeholders[index] = entry["placeholder"]
             choices[index] = None
             continue
-        if shortlists is not None and entry["clip_id"] not in shortlists[index]:
+        clip_ids = entry.get("clip_ids")
+        if clip_ids is None and isinstance(entry.get("clip_id"), str):
+            clip_ids = [entry["clip_id"]]
+        if not isinstance(clip_ids, list) or not 1 <= len(clip_ids) <= mt.MAX_CLIPS_PER_BEAT \
+                or not all(isinstance(clip_id, str) for clip_id in clip_ids):
+            return fail("malformed")
+        if len(set(clip_ids)) != len(clip_ids):
+            return fail("duplicate_clip_in_beat")
+        if expected[index].get("placeholder"):
+            return fail("placeholder_not_preserved")
+        if shortlists is not None and any(
+            clip_id not in shortlists[index] for clip_id in clip_ids
+        ):
             return fail("not_shortlisted")
-        choices[index] = entry["clip_id"]
+        choices[index] = list(clip_ids)
     if set(choices) != set(expected):
         return fail("missing_beat")
-    media = _matcher()._resolve_media_under_root
+    media = mt._resolve_media_under_root
     for index in sorted(choices):
         if choices[index] is None:
             continue
-        candidate = by_id.get(choices[index])
-        if candidate is None:
-            return fail("unknown_clip")
-        try:
-            path = media(candidate["resolved_path"], Path(media_root))
-        except (OSError, ValueError):
-            return fail("unsafe_path")
-        if not path.is_file():
-            return fail("missing_media")
-    ordered = [choices[index] for index in sorted(choices)]
-    if any(a is not None and a == b for a, b in zip(ordered, ordered[1:])):
-        return fail("adjacent_repeat")
-    if prev_choice is not None and ordered[0] == prev_choice:
+        total = 0.0
+        for clip_id in choices[index]:
+            candidate = by_id.get(clip_id)
+            if candidate is None:
+                return fail("unknown_clip")
+            try:
+                path = media(candidate["resolved_path"], Path(media_root))
+            except (OSError, ValueError):
+                return fail("unsafe_path")
+            if not path.is_file():
+                return fail("missing_media")
+            total += float(candidate.get("duration_sec") or 3.0)
+        row = expected[index]
+        available = row.get("available_duration_sec") or row.get("target_duration_sec") \
+            or mt._target_duration_sec(row["beat_text"])
+        deterministic_total = sum(
+            float(clip.get("duration_sec") or 0) for clip in row.get("clips") or []
+        ) or float(row.get("duration_sec") or 0)
+        if total - available > mt.MAX_OVERRUN_SEC + 1e-9 \
+                and deterministic_total - available <= mt.MAX_OVERRUN_SEC + 1e-9:
+            # Reject only when a within-limit option demonstrably existed
+            # (the deterministic choice); otherwise every clip is too long
+            # for this beat and the AI pick is no worse.
+            return fail("overrun_too_large")
+    ordered = [
+        clip_id for index in sorted(choices) if choices[index]
+        for clip_id in choices[index]
+    ]
+    # Adjacent exact repeat across beat boundaries within the section.
+    beat_lists = [choices[index] for index in sorted(choices)]
+    for first, second in zip(beat_lists, beat_lists[1:]):
+        if first and second and first[-1] == second[0]:
+            return fail("adjacent_repeat")
+    if prev_choice is not None and ordered and ordered[0] == prev_choice:
         return fail("boundary_repeat")
-    if next_baseline is not None and ordered[-1] == next_baseline:
+    if next_baseline is not None and ordered and ordered[-1] == next_baseline:
         return fail("boundary_repeat")
     return {"ok": True, "reason": "", "choices": choices, "placeholders": placeholders,
             "rationales": rationales, "visual_intents": visual_intents,
@@ -286,7 +334,10 @@ def validate_proposal(proposal, section, rows, candidates, media_root, prev_choi
 
 def _choice_summary(rows):
     return [
-        {"beat_index": row["beat_index"], "clip_id": row["clip_id"], "score": row["match_score"],
+        {"beat_index": row["beat_index"], "clip_id": row["clip_id"],
+         "clip_ids": [clip["clip_id"] for clip in row.get("clips") or []]
+         or ([row["clip_id"]] if row["clip_id"] else []),
+         "score": row["match_score"],
          "placeholder": row.get("placeholder"), "visual_intent": row.get("visual_intent")}
         for row in rows
     ]
@@ -311,16 +362,22 @@ def _section_shortlists(rows, section_rows, candidates, by_id):
     shortlists = {}
     for row in section_rows:
         index = row["beat_index"]
-        history = [by_id[prior["clip_id"]] for prior in rows
-                   if prior["beat_index"] < index and prior["clip_id"] in by_id]
+        history = [
+            by_id[clip_id] for prior in rows if prior["beat_index"] < index
+            for clip_id in ([clip["clip_id"] for clip in prior.get("clips") or []]
+                            or ([prior["clip_id"]] if prior["clip_id"] else []))
+            if clip_id in by_id
+        ]
         ranked = mt._rank_resolve_candidates(
             row["beat_text"], candidates, history, is_hook=index == 1, allow_previous=True,
             subject=row.get("intended_subject"),
         )
         ids = [item["candidate"]["clip_id"] for item in ranked[:limit]]
-        current = row["clip_id"]
-        if current in by_id and current not in ids:
-            ids = [current, *ids[:limit - 1]]
+        current_ids = [clip["clip_id"] for clip in row.get("clips") or []] \
+            or ([row["clip_id"]] if row["clip_id"] else [])
+        for current in reversed(current_ids):
+            if current in by_id and current not in ids:
+                ids = [current, *ids[:limit - 1]]
         shortlists[index] = ids
     selected = {clip_id for ids in shortlists.values() for clip_id in ids}
     return shortlists, [candidate for candidate in candidates if candidate["clip_id"] in selected]
@@ -379,8 +436,13 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
             )
             continue
         record["attempts"] = attempts
-        prev_choice = next((row["clip_id"] for row in rows if row["beat_index"] == first - 1), None)
-        next_baseline = next((row["clip_id"] for row in rows if row["beat_index"] == last + 1), None)
+        def _beat_clip_ids(row):
+            return [clip["clip_id"] for clip in row.get("clips") or []] \
+                or ([row["clip_id"]] if row["clip_id"] else [])
+        prev_row = next((row for row in rows if row["beat_index"] == first - 1), None)
+        next_row = next((row for row in rows if row["beat_index"] == last + 1), None)
+        prev_choice = _beat_clip_ids(prev_row)[-1] if prev_row and _beat_clip_ids(prev_row) else None
+        next_baseline = _beat_clip_ids(next_row)[0] if next_row and _beat_clip_ids(next_row) else None
         verdict = validate_proposal(
             response, section, section_rows, shortlisted_candidates, media_root, prev_choice, next_baseline,
             shortlists
@@ -388,7 +450,10 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
         if not verdict["ok"]:
             record.update(status="ai_rejected", fallback_reason=verdict["reason"])
             continue
-        history = [by_id[row["clip_id"]] for row in rows if row["beat_index"] < first and row["clip_id"] in by_id]
+        history = [
+            by_id[clip_id] for row in rows if row["beat_index"] < first
+            for clip_id in _beat_clip_ids(row) if clip_id in by_id
+        ]
         new_rows = []
         rejected = None
         for row in section_rows:
@@ -400,28 +465,47 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
                     or row.get("placeholder_reason")
                     or f"AI review left this beat empty ({kind})"
                 )
-                new_rows.append(mt._empty_plan_row(
+                empty = mt._empty_plan_row(
                     row["beat_index"], row["beat_text"], reason,
                     placeholder=kind, subject=row.get("intended_subject"),
                     visual_intent=verdict.get("visual_intents", {}).get(
                         row["beat_index"], row.get("visual_intent")
                     ),
-                ))
+                    role=row.get("section_role") or "analysis",
+                )
+                empty["placeholder_group"] = row.get("placeholder_group")
+                new_rows.append(empty)
                 continue
-            item = mt.score_clip_for_beat(
-                row["beat_text"], choice, candidates, history,
-                is_hook=row["beat_index"] == 1, subject=row.get("intended_subject"),
-            )
-            if item is None:
-                rejected = "adjacent_repeat"
+            items = []
+            for clip_id in choice:
+                item = mt.score_clip_for_beat(
+                    row["beat_text"], clip_id, candidates, history,
+                    is_hook=row["beat_index"] == 1, subject=row.get("intended_subject"),
+                )
+                if item is None:
+                    rejected = "adjacent_repeat"
+                    break
+                items.append(item)
+                history.append(item["candidate"])
+            if rejected:
                 break
+            total = sum(float(item["candidate"].get("duration_sec") or 0) for item in items)
+            available = row.get("available_duration_sec") or row.get("target_duration_sec")
+            combination = {
+                "items": items, "total_duration_sec": total,
+                "gap_sec": max(0.0, (available or total) - total),
+                "overrun_sec": max(0.0, total - (available or total)),
+                "score": sum(item["score"] for item in items) / len(items),
+            }
             new_rows.append(mt._row_from_choice(
-                row["beat_index"], row["beat_text"], item, subject=row.get("intended_subject"),
+                row["beat_index"], row["beat_text"], combination,
+                subject=row.get("intended_subject"),
                 visual_intent=verdict.get("visual_intents", {}).get(
                     row["beat_index"], row.get("visual_intent")
                 ),
+                role=row.get("section_role") or "analysis",
+                available_sec=available,
             ))
-            history.append(item["candidate"])
         if rejected:
             record.update(status="ai_rejected", fallback_reason=rejected)
             continue
@@ -434,6 +518,7 @@ def review_plan(plan, script_text, candidates, media_root, hook, rules_root, mod
         }
         for old, new in zip(section_rows, new_rows):
             rows[rows.index(old)] = new
+        mt.apply_planned_timing(rows)
         corrections = [
             {"beat_index": old["beat_index"], "from": old.get("visual_intent"),
              "to": new.get("visual_intent")}

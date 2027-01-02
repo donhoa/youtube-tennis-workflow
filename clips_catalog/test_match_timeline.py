@@ -368,7 +368,7 @@ class TimelineMatcherTests(unittest.TestCase):
         )
         repeat = next(item for item in repeat_penalty if item["candidate"]["clip_id"] == "repeat")
         self.assertIn(
-            "recent repeat with recency decay (1 in last 2 selections): -12",
+            "exact clip reuse (1 previous): -10",
             repeat["penalties"],
         )
         older_repeat = _rank_resolve_candidates(
@@ -383,7 +383,7 @@ class TimelineMatcherTests(unittest.TestCase):
         )
         older = next(item for item in older_repeat if item["candidate"]["clip_id"] == "repeat")
         self.assertIn(
-            "recent repeat with recency decay (1 in last 4 selections): -8",
+            "exact clip reuse (1 previous): -10",
             older["penalties"],
         )
 
@@ -599,7 +599,7 @@ class TimelineMatcherTests(unittest.TestCase):
                 {"clip_id": "z-fit", "relative_path": "fit.mp4", "players": ["jannik-sinner"], "duration_sec": 4},
             ], "Sinner calmly explains how this match changed his entire career.")
             self.assertEqual("z-fit", plan["beats"][0]["clip_id"])
-            self.assertEqual(4.0, plan["beats"][0].get("target_duration_sec"))
+            self.assertAlmostEqual(10 * 60 / 162, plan["beats"][0].get("target_duration_sec"))
 
     def test_explicit_player_and_event_conflicts_lose_to_matching_player(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -781,7 +781,7 @@ class TimelineMatcherTests(unittest.TestCase):
                     "players": record["players"], "year": None, "grand_slam": None,
                     "actions": record["actions"]}
             clip["features"] = clip_features(clip)
-            legacy = score_candidates(text, 1.6, [clip], {})
+            legacy = score_candidates(text, 4 * 60 / 162, [clip], {})
             self.assertEqual(round(resolve_score, 3), legacy[0]["score"])
 
     def test_bad_learned_aliases_warn_and_keep_builtin_matching(self):
@@ -801,7 +801,7 @@ class TimelineMatcherTests(unittest.TestCase):
         self.assertIn("shot-return", features["actions"])
         self.assertNotIn("shot-serve", features["actions"])
 
-    def test_approved_plan_preserves_trim_when_generating_lua(self):
+    def test_approved_plan_never_trims_when_generating_lua(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             media = root / "clip.mp4"
@@ -814,11 +814,10 @@ class TimelineMatcherTests(unittest.TestCase):
                 "--from-plan", str(plan_path), "--media-root", str(root), "--lua-out", str(output),
             ]))
             lua = output.read_text(encoding="utf-8")
-            self.assertIn("targetDuration = 4.0", lua)
             self.assertIn("sourceDuration = 10.0", lua)
-            self.assertIn('GetClipProperty("FPS")', lua)
-            self.assertIn("startFrame = ", lua)
-            self.assertIn("endFrame = ", lua)
+            self.assertNotIn("targetDuration = 4.0", lua)
+            self.assertNotIn("startFrame", lua)
+            self.assertNotIn("endFrame", lua)
 
     def test_plan_row_description_comes_from_selected_catalog_record(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -989,7 +988,7 @@ class AiReviewFlowTests(unittest.TestCase):
             self.assertEqual(0, self.run_main(hook=self.good_hook()))
         saved = json.loads(self.plan_path.read_text(encoding="utf-8"))
         self.assertEqual("applied", saved["ai_review"]["status"])
-        self.assertEqual(1, saved["version"])
+        self.assertEqual(2, saved["version"])
 
     def test_ai_failure_still_exits_zero_with_deterministic_rows(self):
         def failing(payload, model):

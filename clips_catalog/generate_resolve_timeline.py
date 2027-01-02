@@ -11,14 +11,14 @@ from pathlib import Path, PurePosixPath
 if __package__:
     from .match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
-    detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
-    _target_duration_sec, visual_intent_for,
+    choose_combination, detect_placeholder, group_fragments, parse_script, score_candidates,
+    section_role, split_beats, _history_clip_id, _target_duration_sec, visual_intent_for,
 )
 else:
     from match_timeline import (
     SubjectTracker, _normalize_slug, _resolve_candidate, clip_features,
-    detect_placeholder, group_fragments, parse_script, score_candidates, split_beats,
-    _target_duration_sec, visual_intent_for,
+    choose_combination, detect_placeholder, group_fragments, parse_script, score_candidates,
+    section_role, split_beats, _history_clip_id, _target_duration_sec, visual_intent_for,
 )
 
 
@@ -244,27 +244,32 @@ def select_candidates(candidates, sample_count=None):
 
 def parse_beats(script_text):
     beats = []
-    for section in parse_script(script_text):
+    sections = parse_script(script_text)
+    for position, section in enumerate(sections):
         section_beats = []
         for line in section.text.splitlines():
             section_beats.extend(
-                text.strip() for text in split_beats(line) if text.strip()
+                text.strip() for text in split_beats(line, group=False) if text.strip()
             )
-        # Fragments on their own line still group with a neighboring beat.
-        for text in group_fragments(section_beats):
-            beats.append({"section": section.name, "text": text})
+        # Fragments on their own line still group with a neighboring beat,
+        # except in the hook, where they may take their own quick cut.
+        if position != 0:
+            section_beats = group_fragments(section_beats)
+        role = section_role(position, len(sections))
+        for text in section_beats:
+            beats.append({"section": section.name, "section_role": role, "text": text})
     if not beats:
         raise ValueError("The script contains no non-empty lines or beats.")
     return beats
 
 
 def match_beats(beats, candidates):
+    """1-3 untrimmed clips per beat; short combinations leave a gap entry."""
     if not candidates:
         raise ValueError("No usable catalog candidates are available.")
     usage = {}
     history = []
     matches = []
-    previous_path = None
     by_path = {candidate["file_path"]: candidate for candidate in candidates}
     tracker = SubjectTracker()
     catalog_players = set()
@@ -276,44 +281,86 @@ def match_beats(beats, candidates):
     for beat in beats:
         section_texts.setdefault(beat["section"], []).append(beat["text"])
     current_section = None
+    narration = 0.0
+    planned = 0.0
+    chart_run: list[dict] = []
+
+    def flush_chart_run():
+        # Consecutive chart beats merge into one placeholder gap.
+        if not chart_run:
+            return
+        total = sum(item["placeholder"]["target_duration_sec"] for item in chart_run)
+        first = chart_run[0]
+        first["placeholder"]["target_duration_sec"] = total
+        matches.append(first)
+        chart_run.clear()
+
     for number, beat in enumerate(beats, 1):
         if beat["section"] != current_section:
+            flush_chart_run()
             current_section = beat["section"]
             tracker.start_section(section_texts[current_section])
         subject = tracker.intended_subject(beat["text"])
+        target = _target_duration_sec(beat["text"])
+        available = max(0.5, target - (planned - narration))
         placeholder = detect_placeholder(
             beat["text"], catalog_players, catalog_slams, is_first_beat=number == 1,
         )
         if placeholder:
-            matches.append({
+            entry = {
                 "beat": beat, "clip": None, "intended_subject": subject,
                 "visual_intent": visual_intent_for(beat["text"], placeholder[0], beat["section"]),
                 "placeholder": {"kind": placeholder[0], "reason": placeholder[1],
                                 "beat_index": number, "beat_text": beat["text"],
-                                "target_duration_sec": _target_duration_sec(beat["text"])},
-            })
+                                "target_duration_sec": available},
+            }
+            if placeholder[0] == "chart":
+                chart_run.append(entry)
+            else:
+                flush_chart_run()
+                matches.append(entry)
+            narration += target
+            planned += available
             continue
-        available = candidates
-        if len(candidates) > 1:
-            alternatives = [clip for clip in candidates if clip["file_path"] != previous_path]
-            if alternatives:
-                available = alternatives
-        unused = [clip for clip in available if usage.get(clip["file_path"], 0) == 0]
-        if unused:
-            available = unused
+        flush_chart_run()
         query = "\n".join(part for part in (beat["section"], beat["text"]) if part)
         ranked = score_candidates(
-            query, None, available, usage, subject=subject, history=history,
+            query, None, candidates, usage, subject=subject, history=history,
             is_hook=number == 1, section_text=beat["section"],
         )
-        chosen = by_path[ranked[0]["file_path"]]
-        usage[chosen["file_path"]] = usage.get(chosen["file_path"], 0) + 1
-        history.append({"clip_id": chosen["file_path"], **ranked[0]})
-        previous_path = chosen["file_path"]
-        matches.append({
-            "beat": beat, "clip": chosen, "intended_subject": subject,
-            "visual_intent": visual_intent_for(beat["text"], section_text=beat["section"]),
-        })
+        items = [{
+            "candidate": {
+                "clip_id": item["file_path"], "resolved_path": item["file_path"],
+                "duration_sec": item["duration_sec"],
+                "players": {_normalize_slug(player) for player in
+                            by_path[item["file_path"]].get("players", [])},
+                "_public": item,
+            },
+            "score": item["score"], "penalties": [],
+        } for item in ranked]
+        combination = choose_combination(
+            items, available, role=beat.get("section_role", "analysis"),
+            subject=subject, beat_text=beat["text"],
+            previous_clip_id=_history_clip_id(history[-1]) if history else None,
+        )
+        chosen = [by_path[item["candidate"]["_public"]["file_path"]]
+                  for item in combination["items"]]
+        for clip in chosen:
+            usage[clip["file_path"]] = usage.get(clip["file_path"], 0) + 1
+            history.append({"clip_id": clip["file_path"]})
+            matches.append({
+                "beat": beat, "clip": clip, "intended_subject": subject,
+                "visual_intent": visual_intent_for(beat["text"], section_text=beat["section"]),
+            })
+        if combination["gap_sec"] > 0:
+            matches.append({
+                "beat": beat, "clip": None, "intended_subject": subject,
+                "visual_intent": visual_intent_for(beat["text"], section_text=beat["section"]),
+                "gap": {"duration_sec": combination["gap_sec"], "beat_text": beat["text"]},
+            })
+        narration += target
+        planned += combination["total_duration_sec"] + combination["gap_sec"]
+    flush_chart_run()
     return matches
 
 
@@ -343,22 +390,24 @@ def render_lua(matches):
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             return float(value)
         # Legacy rows may lack target_duration_sec; estimate from beat text
-        # at the existing 150 wpm convention (see _target_duration_sec).
+        # at the 162 wpm convention (see _target_duration_sec).
         return _target_duration_sec(beat_text) if beat_text else None
 
     def timing(match):
+        # Clips are never trimmed: only the full source duration is recorded
+        # (for cursor advance on failure); no target duration is emitted.
         clip = match["clip"]
-        fields = []
-        # No estimate fallback for real clips: untimed/legacy rows stay
-        # untrimmed exactly as before; only placeholders estimate a gap.
-        target = _duration(clip.get("target_duration_sec"))
-        if target is not None:
-            fields.append(f", targetDuration = {target}")
         if clip.get("duration_sec") is not None:
-            fields.append(f", sourceDuration = {clip['duration_sec']}")
-        return "".join(fields)
+            return f", sourceDuration = {clip['duration_sec']}"
+        return ""
 
     def entry(match):
+        gap = match.get("gap")
+        if gap:
+            # Short combination: empty space until the next beat.
+            return "    { gap = %s, beat = %s }," % (
+                gap["duration_sec"], lua_quote(gap.get("beat_text") or ""),
+            )
         placeholder = match.get("placeholder")
         if placeholder:
             # Intentional empty slot: never a substitute clip. The Lua loop
@@ -438,7 +487,11 @@ local function advanceBy(seconds)
     end
 end
 for _, clip in ipairs(clips) do
-    if clip.placeholder then
+    if clip.gap then
+        local gapFrames = math.max(1, math.floor(clip.gap * timelineFps + 0.5))
+        print("GAP: blank space of " .. gapFrames .. " frames -- " .. clip.beat)
+        cursor = cursor + gapFrames
+    elseif clip.placeholder then
         local gapFrames = math.max(1, math.floor((clip.targetDuration or 1) * timelineFps + 0.5))
         print("PLACEHOLDER (" .. clip.placeholder .. "): blank gap of " .. gapFrames ..
               " frames for manual footage/graphic -- " .. clip.beat)
@@ -447,36 +500,20 @@ for _, clip in ipairs(clips) do
     local imported = pool:ImportMedia({{clip.path}})
     if not imported or not imported[1] then
         print("FAILED: import " .. clip.path)
-        advanceBy(clip.targetDuration or clip.sourceDuration)
+        advanceBy(clip.sourceDuration)
     else
-        local appended
-        if clip.targetDuration and clip.sourceDuration then
-            local fps = tonumber(imported[1]:GetClipProperty("FPS"))
-            if not fps or fps <= 0 then
-                print("FAILED: cannot determine source FPS for " .. clip.path)
-            else
-                local sourceFrames = math.max(1, math.floor(clip.sourceDuration * fps + 0.5))
-                local length = math.min(sourceFrames, math.max(1, math.floor(clip.targetDuration * fps + 0.5)))
-                local startFrame = math.min(math.floor(fps * 0.25 + 0.5), sourceFrames - length)
-                local endFrame = startFrame + length
-                appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], startFrame = startFrame, endFrame = endFrame, recordFrame = cursor}}}})
-            end
-        else
-            if clip.targetDuration then
-                print("WARNING: missing source duration; appending untrimmed " .. clip.path)
-            end
-            appended = pool:AppendToTimeline({{{{mediaPoolItem = imported[1], recordFrame = cursor}}}})
-        end
+        -- Clips play in full; never trimmed to the beat.
+        local appended = pool:AppendToTimeline({{mediaPoolItem = imported[1], recordFrame = cursor}})
         if not appended or (type(appended) == "table" and #appended == 0) then
             print("FAILED: append " .. clip.path)
-            advanceBy(clip.targetDuration or clip.sourceDuration)
+            advanceBy(clip.sourceDuration)
         else
             local item = type(appended) == "table" and appended[1] or appended
             local itemEnd = item and item.GetEnd and item:GetEnd()
             if itemEnd and itemEnd > cursor then
                 cursor = itemEnd
             else
-                advanceBy(clip.targetDuration or clip.sourceDuration)
+                advanceBy(clip.sourceDuration)
             end
         end
     end
